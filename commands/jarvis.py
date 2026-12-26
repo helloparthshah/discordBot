@@ -1,7 +1,7 @@
 """/jarvis: a voice assistant for whoever is talking to the bot.
 
 Say "Hey Jarvis" and a request. Playback commands are matched directly; anything
-else goes to the server /chat uses. The speech work is done by a separate
+else goes to OpenAI, as text. The speech work is done by a separate
 process, see utils/jarvis/client.py.
 
 The audio comes from the clip buffer's receiver, so while /record or /call has
@@ -19,7 +19,7 @@ from discord.ext import commands, tasks
 from pydub import AudioSegment
 
 from commands.clip import DEFAULT_CLIP_SECONDS, WINDOW_SECONDS
-from utils import audio_player, chat_server, clip_buffer
+from utils import audio_player, clip_buffer, openai_chat
 from utils.jarvis import client, intents
 from utils.voice_client import MISSING_DEPENDENCY_MESSAGE, RECV_AVAILABLE
 
@@ -29,12 +29,13 @@ _timing = logging.getLogger("jarvis.timing")
 
 CHECK_INTERVAL = 5
 IDENTIFIER = "jarvis"
-ANSWER_TIMEOUT = 25
 MAX_SPOKEN = 350  # characters, about 25 seconds
 
 ASK = ("You are the voice assistant in a Discord voice channel, and your reply will "
        "be read aloud. Answer in one or two short sentences of plain spoken English, "
-       "with no markdown, lists, links or emoji. The request: ")
+       "with no markdown, lists, links or emoji. The request was transcribed from "
+       "speech, so allow for misheard words. You can't look anything up, so say so if "
+       "asked for live information such as weather, news or scores.")
 
 
 def speakable(text: str) -> str:
@@ -155,8 +156,8 @@ class Jarvis(commands.Cog):
 
     async def _announce(self, guild: discord.Guild, channel) -> bool:
         notice = (f"🎙️  I'm listening for **\"Hey Jarvis\"** in {channel.mention}. "
-                  f"Only what follows it is transcribed, and no audio or text is "
-                  f"saved. `/jarvis enabled:false` turns this off.")
+                  f"Only what follows it is transcribed, and I don't save audio or "
+                  f"text. Questions are sent to OpenAI as text. `/jarvis enabled:false` turns this off.")
         for target in (channel, self.channels[guild.id]):
             try:
                 await target.send(notice)
@@ -355,11 +356,9 @@ class Jarvis(commands.Cog):
 
     async def _do_ask(self, spoken, intent) -> str:
         try:
-            answer = await asyncio.to_thread(
-                chat_server.ask, ASK + intent.text, spoken.guild.id, spoken.user.name,
-                ANSWER_TIMEOUT)
-        except chat_server.ChatError:
-            return "Sorry, I can't reach the server I get answers from."
+            answer = await asyncio.to_thread(openai_chat.ask, ASK, intent.text)
+        except openai_chat.OpenAIError as exc:
+            return str(exc)
         return speakable(answer) or "Sorry, I didn't get an answer."
 
 

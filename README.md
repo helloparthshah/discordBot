@@ -9,6 +9,6 @@
     pip install -r requirements.txt
     python tools/fetch_jarvis_models.py
 
-It can play a song, skip, pause, resume, stop, change the volume, play a soundboard sound and clip the last 30 seconds. Anything else goes to the server `/chat` uses; set `CHAT_SERVER_URL` in `.env` to change its address.
+It can play a song, skip, pause, resume, stop, change the volume, play a soundboard sound and clip the last 30 seconds. Anything else is sent to OpenAI as text, which needs `OPENAI_API_KEY` in `.env`; `OPENAI_MODEL` picks another model.
 
-Speech is handled on this machine by a separate process that uses about 400MB of memory. No audio or transcripts are saved. openWakeWord's pretrained "hey jarvis" model is licensed for non-commercial use only.
+Speech is handled on this machine by a separate process that uses about 400MB of memory. The bot saves no audio or transcripts. openWakeWord's pretrained "hey jarvis" model is licensed for non-commercial use only.

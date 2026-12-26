@@ -1,4 +1,4 @@
-"""The LLM server behind /chat and the voice assistant."""
+"""The LLM server behind /chat."""
 import os
 
 import requests
