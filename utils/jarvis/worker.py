@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from utils.jarvis import protocol
+from utils.jarvis.intents import only_the_name
 from utils.jarvis.wake import FRAME, SAMPLE_RATE, Detector, Models, SpeechDetector
 
 _log = logging.getLogger("jarvis.worker")
@@ -37,12 +38,18 @@ SPEECH_THRESHOLD = 0.5
 END_SILENCE = 0.7
 # After "Jarvis", how long to wait for a request to begin.
 START_TIMEOUT = 5.0
+# When someone pauses after "Jarvis", the end of the name can pass for a whole
+# request. That's only known once it's transcribed, so this much of what they
+# say meanwhile is held, and listened to if it was. Only once per "Jarvis", so a
+# noisy microphone can't keep it listening to talk that isn't meant for it.
+HOLD = 3.0
 MAX_REQUEST = 12.0
-# The wake word fires within about 100ms of the word ending, so a request run
-# straight on from it can begin slightly before the detection.
-PREROLL_FRAMES = 1
-# Speech frames needed before a pause counts as the end of a request, so the
-# tail of "Jarvis" isn't taken for one.
+# The wake word fires up to a quarter of a second after the word ends, by when
+# the request may have begun. Start this far back, or "clip that" becomes
+# "that". It can catch the end of "Jarvis", which intents.py allows for.
+PREROLL_FRAMES = 3
+# Speech frames needed before a pause counts as the end of a request. At least
+# one must come after the detection, so the end of "Jarvis" isn't taken for one.
 MIN_SPEECH_FRAMES = 2
 
 # Discord sends nothing while someone is silent. Once packets have been missing
@@ -58,6 +65,8 @@ MAX_BACKLOG = 2 * SAMPLE_RATE
 # while they talk, and the models release the GIL.
 LISTENERS = 3
 STATS_INTERVAL = 60
+
+TRANSCRIBED = "transcribed"  # from the transcribing thread to the listening one
 
 
 class Speaker:
@@ -81,7 +90,11 @@ class Speaker:
         self.request: list | None = None
         self.vad: SpeechDetector | None = None
         self.speech_frames = 0
+        self.speech_after = 0
         self.quiet = 0.0
+        # What came after a request that's still being transcribed
+        self.held: deque | None = None
+        self.retried = False
 
     def add(self, pcm: bytes, now: float) -> None:
         converted, self.resample_state = audioop.ratecv(
@@ -101,11 +114,19 @@ class Speaker:
             self.filled_until = now
 
     def finished(self, now: float) -> bool:
-        return self.request is None and now - self.last_packet > FORGET_AFTER
+        return (self.request is None and self.held is None
+                and now - self.last_packet > FORGET_AFTER)
 
     def position(self) -> float:
         """When the audio about to be looked at was said."""
         return self.filled_until - len(self.pending) / SAMPLE_RATE
+
+    def transcribed(self, nothing_said: bool) -> None:
+        held, self.held = self.held, None
+        if nothing_said and self.request is None:
+            self._begin()
+            self.retried = True
+            self.pending = np.concatenate([*held, self.pending])
 
     def close(self) -> None:
         self._near_miss()
@@ -121,15 +142,21 @@ class Speaker:
         while len(self.pending) >= FRAME:
             frame, self.pending = self.pending[:FRAME], self.pending[FRAME:]
             if self.request is None:
+                if self.held is not None:
+                    self.held.append(frame)
                 score = self.detector.score(frame)
                 self.peak = max(self.peak, score)
                 if score > WAKE_THRESHOLD:
+                    self.stats["wakes"] += 1
+                    self.retried = False
                     self._begin()
                 elif score < NEAR_MISS / 2:
                     self._near_miss()
                 self.recent.append(frame)
                 if self.request is not None:
-                    self.request.extend(self.recent)
+                    for earlier in self.recent:
+                        self._capture(earlier)
+                    self.speech_after = 0
                 continue
             done = self._capture(frame)
             if done is not None:
@@ -137,26 +164,28 @@ class Speaker:
         return None
 
     def _begin(self) -> None:
-        self.stats["wakes"] += 1
         self.peak = 0.0
         self.request = []
         self.vad = SpeechDetector(self.models)
-        self.speech_frames = 0
+        self.speech_frames = self.speech_after = 0
         self.quiet = 0.0
 
     def _capture(self, frame: np.ndarray) -> np.ndarray | None:
         self.request.append(frame)
         if self.vad.probability(frame) > SPEECH_THRESHOLD:
             self.speech_frames += 1
+            self.speech_after += 1
             self.quiet = 0.0
         else:
             self.quiet += FRAME_SECONDS
 
         length = len(self.request) * FRAME_SECONDS
-        started = self.speech_frames >= MIN_SPEECH_FRAMES
+        started = self.speech_frames >= MIN_SPEECH_FRAMES and self.speech_after
         if started and (self.quiet >= END_SILENCE or length >= MAX_REQUEST):
             audio = np.concatenate(self.request)
             self._end()
+            if not self.retried:
+                self.held = deque(maxlen=int(HOLD / FRAME_SECONDS))
             return audio
         if not started and length >= START_TIMEOUT:
             self.stats["silent"] += 1
@@ -305,6 +334,11 @@ class Worker:
         self.stats_due = self.now + STATS_INTERVAL
 
     def _accept(self, message) -> None:
+        if message[0] == TRANSCRIBED:
+            _, key, nothing_said = message
+            if (speaker := self.speakers.get(key)) and speaker.held is not None:
+                speaker.transcribed(nothing_said)
+            return
         kind, guild, user, payload, self.now = message
         if kind == protocol.FORGET:
             for key in [key for key in self.speakers if key[0] == guild]:
@@ -324,6 +358,11 @@ class Worker:
                 text = self.transcriber(audio)
             except Exception:
                 _log.exception("Couldn't transcribe a request")
+                self.inbox.put((TRANSCRIBED, (guild, user), False))
+                continue
+            nothing_said = only_the_name(text)
+            self.inbox.put((TRANSCRIBED, (guild, user), nothing_said))
+            if nothing_said:
                 continue
             self.send(protocol.HEARD, guild, user, json.dumps({
                 "text": text,

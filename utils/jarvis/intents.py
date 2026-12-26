@@ -32,7 +32,7 @@ _LEAD = re.compile(
     r"(?:(?:please|can you|could you|would you|will you|go ahead and)[ ,]+)*", re.I)
 _TAIL = re.compile(r"(?:[ ,]+(?:please|for me|jarvis|thanks|thank you|now))+$", re.I)
 
-_SKIP = re.compile(r"(?:skip|next)(?: (?:this|that|it|the|to the next))?(?: (?:song|track|one))?"
+_SKIP = re.compile(r"(?:skip|next)(?: (?:this|that|it|the|to the next))?(?: (?:song|track|one|on))?"
                    r"|(?:play|go to|skip to) the next (?:song|track|one)")
 _PAUSE = re.compile(rf"pause(?: {_MUSIC})?")
 _RESUME = re.compile(rf"(?:resume|unpause|continue|keep playing)(?: playing)?(?: {_MUSIC})?"
@@ -47,14 +47,17 @@ _UP = re.compile(rf"turn (?:up {_THING}|{_THING} up)|(?:make it )?louder|volume 
                  r"|(?:raise|increase) the volume")
 _DOWN = re.compile(rf"turn (?:down {_THING}|{_THING} down)|(?:make it )?(?:quieter|softer)"
                    r"|volume down|(?:lower|decrease|reduce) the volume")
-# "Clip that" is often heard as "click that" or "flip that"
-_CLIP = re.compile(rf"(?:click|flip) that|clip(?: (?:that|this|it))?(?: the)?(?: last {_NUMBER} seconds?)?")
+# "Clip that" is often heard as one of these
+_CLIP = re.compile(rf"(?:click|flip|put|hit) that|clip(?: (?:that|this|it))?(?: the)?(?: last {_NUMBER} seconds?)?")
 _SOUND_LAST = re.compile(r"play (?:the |a |an )?(?P<x>.+?) sound(?: effect)?"
                          r"(?: (?:from|on) the sound ?board)?", re.I)
 _SOUND_FIRST = re.compile(r"play (?:the |a )?(?:sound ?board )?sound(?: effect)?"
                           r"(?: called| named)? (?P<x>.+)", re.I)
 _BOARD = re.compile(r"play (?:the |a |an )?(?P<x>.+?) (?:from|on) the sound ?board", re.I)
 _PLAY = re.compile(r"play (?:me )?(?:the song )?(?P<x>.+)", re.I)
+
+
+_FIRST_WORDS = ("skip", "next", "pause", "resume", "stop", "clip", "turn", "volume")
 
 
 def number(words: str) -> int | None:
@@ -79,12 +82,43 @@ def number(words: str) -> int | None:
 
 def parse(heard: str) -> Intent | None:
     """None if there's nothing in it but the wake word."""
+    intent = _parse(heard)
+    if intent is None or intent.kind != "ask":
+        return intent
+    # The end of "Jarvis" can run into the first word: "splay", "presume" for
+    # "resume". Correct it if that makes the whole thing a command.
+    words = intent.text.split()
+    if len(words) > 1 and words[0].lower() in ("s", "is", "to", "this"):
+        words = words[1:]
+    first = re.sub(r"\W", "", words[0].lower())
+    if first in ("splay", "display"):
+        return _parse(" ".join(["play", *words[1:]]))
+    for command in difflib.get_close_matches(first, _FIRST_WORDS, n=2, cutoff=0.6):
+        corrected = _parse(" ".join([command, *words[1:]]))
+        if corrected.kind not in ("ask", "play", "sound"):
+            return corrected
+    return intent
+
+
+def only_the_name(heard: str) -> bool:
+    """Whether this is just "Jarvis" or the hiss at the end of it ("Psss").
+
+    Whisper also writes "you" when there's next to nothing to hear.
+    """
+    rest = re.sub(r"[^a-z0-9]", "", _LEAD.sub("", " ".join(heard.split())).lower())
+    return not re.search(r"[aeiouy0-9]", rest) or rest == "you"
+
+
+def _parse(heard: str) -> Intent | None:
     whole = _LEAD.sub("", " ".join(heard.split())).strip(" .,!?")
     if not whole:
         return None
     # A song keeps its ending: "play Please Please Please" is not "play"
     play = _PLAY.fullmatch(whole)
     text = _TAIL.sub("", whole)
+    # Whisper can get stuck on a one-word request: "Stop Stop Stop Stop Stop"
+    if re.fullmatch(r"(\w+)(?:\W+\1){3,}", text, re.I):
+        text = text.split()[0]
     if play and text.lower() == "play" and play["x"].lower() != "please":
         return Intent("play", play["x"])
     plain = re.sub(r"[,.!?]", "", text.lower())

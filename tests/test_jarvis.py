@@ -5,11 +5,11 @@ Covers the parts of /jarvis that need no models, network or Discord.
 import types
 import unittest
 from collections import Counter
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from commands.jarvis import MAX_SPOKEN, speakable
 from utils import clip_buffer
-from utils.jarvis.intents import closest, parse
+from utils.jarvis.intents import closest, only_the_name, parse
 from utils.voice_client import voice_recv
 
 
@@ -26,7 +26,8 @@ class Commands(unittest.TestCase):
         self.check("skip", "Skip this song.", "Hey Jarvis, skip.", "Next song", "play the next one")
         self.check("pause", "Pause the music.", "pause it")
         self.check("resume", "Resume.", "Play.", "play please", "continue playing", "unpause the song")
-        self.check("stop", "Stop.", "stop the music please", "stop playing")
+        self.check("stop", "Stop.", "stop the music please", "stop playing",
+                   "Stop Stop Stop Stop Stop Stop")
 
     def test_volume(self):
         self.check("volume", "Set the volume to 40%.", "volume forty",
@@ -51,12 +52,26 @@ class Commands(unittest.TestCase):
         self.assertIsNone(closest("of silence", ["bruh", "Airhorn"]))
 
     def test_clips(self):
-        self.check("clip", "Clip that.", "clip it please", "click that")
+        self.check("clip", "Clip that.", "clip it please", "click that", "Put that.")
         self.check("clip", "clip the last 20 seconds", number=20)
 
     def test_questions_are_not_commands(self):
         self.check("ask", "how do I stop hiccups?", "what's the volume of a sphere",
                    "who sings stop", "What is the capital of France?")
+
+    def test_end_of_the_wake_word_in_front(self):
+        self.check("play", "Splay blinding lights", text="blinding lights")
+        self.check("resume", "Presume.", "to resume")
+        self.check("pause", "cause")
+        self.check("skip", "Skit this song")
+        self.check("ask", "is water wet", "top ten songs of all time", "because of what",
+                   "cause of the war", "how do I resume a download")
+
+    def test_only_the_name(self):
+        for heard in ("", "Jarvis.", "Hey Jarvis!", "Psssss...", "Sss", "you"):
+            self.assertTrue(only_the_name(heard), heard)
+        for heard in ("Stop.", "Skip.", "Jarvis, play.", "40", "Who are you?"):
+            self.assertFalse(only_the_name(heard), heard)
 
     def test_nothing_said(self):
         for phrase in ("", "Jarvis.", "Hey Jarvis!"):
@@ -147,6 +162,37 @@ class FallingBehind(unittest.TestCase):
         self.assertAlmostEqual(len(speaker.pending) / 16000, 1.0, delta=0.01)
         speaker.fill_gap(now + 1)
         self.assertAlmostEqual(len(speaker.pending) / 16000, 2.0, delta=0.01)
+
+    def test_listens_again_once_after_only_the_name(self):
+        try:
+            import numpy as np
+            from utils.jarvis.worker import FRAME, Speaker
+        except ImportError:
+            self.skipTest("needs numpy and onnxruntime")
+        speaker = Speaker(MagicMock(quiet=(None, None, None)), 0.0, Counter())
+        # Loud frames are speech, and 9s are the wake word
+        speaker.detector = MagicMock(score=lambda frame: float(frame[0] == 9))
+        vad = MagicMock(probability=lambda frame: float(frame[0] > 0))
+
+        def say(*levels):
+            speaker.pending = np.concatenate(
+                [speaker.pending, *(np.full(FRAME, level, np.int16) for level in levels)])
+            return speaker.step()
+
+        patcher = patch("utils.jarvis.worker.SpeechDetector", return_value=vad)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        quiet = [0] * 10
+        self.assertIsNotNone(say(9, 1, *quiet))      # the end of the name
+        self.assertIsNone(say(5, 5))                 # said while it's transcribed
+        speaker.transcribed(nothing_said=True)
+        audio, _ = say(*quiet)
+        self.assertIn(5, audio)
+        self.assertIsNone(speaker.held)              # no third chance
+        self.assertIsNone(say(5, 5, *quiet))
+        self.assertIsNotNone(say(9, 5, 5, *quiet))   # until the name is said again
+        speaker.transcribed(nothing_said=False)
+        self.assertIsNone(say(5, 5, *quiet))
 
 
 if __name__ == "__main__":
