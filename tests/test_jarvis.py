@@ -24,7 +24,7 @@ class Commands(unittest.TestCase):
 
     def test_playback(self):
         self.check("skip", "Skip this song.", "Hey Jarvis, skip.", "Next song", "play the next one")
-        self.check("pause", "Pause the music.", "pause it")
+        self.check("pause", "Pause the music.", "pause it", "s. pause", "This pause")
         self.check("resume", "Resume.", "Play.", "play please", "continue playing", "unpause the song")
         self.check("stop", "Stop.", "stop the music please", "stop playing",
                    "Stop Stop Stop Stop Stop Stop")
@@ -66,6 +66,14 @@ class Commands(unittest.TestCase):
         self.check("skip", "Skit this song")
         self.check("ask", "is water wet", "top ten songs of all time", "because of what",
                    "cause of the war", "how do I resume a download")
+
+    def test_loading_a_song_sounds_the_same(self):
+        from pydub import effects
+        from pydub.generators import Sine
+        from utils.audio_player import normalize
+        song = Sine(440).to_audio_segment(2500, volume=-9).set_channels(2).set_frame_rate(48000)
+        self.assertEqual(normalize(song, 6.0).raw_data,
+                         effects.normalize(song, headroom=6.0).raw_data)
 
     def test_only_the_name(self):
         for heard in ("", "Jarvis.", "Hey Jarvis!", "Psssss...", "Sss", "you"):
@@ -186,7 +194,8 @@ class FallingBehind(unittest.TestCase):
         self.assertIsNotNone(say(9, 1, *quiet))      # the end of the name
         self.assertIsNone(say(5, 5))                 # said while it's transcribed
         speaker.transcribed(nothing_said=True)
-        audio, _ = say(*quiet)
+        audio, _, scrap = say(*quiet)
+        self.assertTrue(scrap)
         self.assertIn(5, audio)
         self.assertIsNone(speaker.held)              # no third chance
         self.assertIsNone(say(5, 5, *quiet))

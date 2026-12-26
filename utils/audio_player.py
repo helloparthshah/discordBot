@@ -1,6 +1,8 @@
 import asyncio
+import audioop
 from io import BytesIO
 import logging
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -12,13 +14,49 @@ import discord
 from discord import VoiceClient
 from discord.enums import SpeakingState
 from discord.opus import Encoder as OpusEncoder, OPUS_SILENCE
-from pydub import AudioSegment, effects
+from pydub import AudioSegment
 import pydub
 import traceback
 
 from utils.voice_client import VoiceClientCls
 
 _log = logging.getLogger(__name__)
+
+
+def load_song(path: str) -> AudioSegment:
+    """Decode a file to exactly what the mixer plays, 48kHz stereo. Blocking.
+
+    Not AudioSegment.from_file: it ignores the rate and channels asked for, and
+    converting afterwards holds the GIL, see normalize().
+    """
+    decoded = subprocess.run(
+        [AudioSegment.converter, "-v", "error", "-i", path, "-vn", "-f", "s16le",
+         "-ar", "48000", "-ac", "2", "-"],
+        stdin=subprocess.DEVNULL, capture_output=True)
+    if decoded.returncode or not decoded.stdout:
+        reason = decoded.stderr.decode(errors="replace").strip().splitlines()
+        raise ValueError(f"couldn't decode it ({reason[-1] if reason else 'no audio'})")
+    return AudioSegment(decoded.stdout, metadata={
+        "channels": 2, "sample_width": 2, "frame_rate": 48000, "frame_width": 4})
+
+
+def normalize(sound: AudioSegment, headroom: float) -> AudioSegment:
+    """pydub's effects.normalize, a second of audio at a time.
+
+    audioop holds the GIL, so doing a whole song in one go stops every other
+    thread, and voice packets are lost, however far off the event loop it is.
+    """
+    data, width = memoryview(sound.raw_data), sound.sample_width
+    step = sound.frame_width * sound.frame_rate
+    pieces = [data[start:start + step] for start in range(0, len(data), step)]
+    peak = max((audioop.max(piece, width) for piece in pieces), default=0)
+    if not peak:
+        return sound
+    factor = sound.max_possible_amplitude * 10 ** (-headroom / 20) / peak
+    louder = bytearray(len(data))
+    for start, piece in zip(range(0, len(data), step), pieces):
+        louder[start:start + step] = audioop.mul(piece, width, factor)
+    return sound._spawn(bytes(louder))
 
 
 class AudioPlayer(threading.Thread):
@@ -533,7 +571,7 @@ class AudioPlayer(threading.Thread):
         newSound = (newSound.set_frame_rate(self.SAMPLING_RATE)
                             .set_channels(self.CHANNELS)
                             .set_sample_width(self.SAMPLE_WIDTH))
-        newSound = effects.normalize(newSound, headroom=self.MIX_HEADROOM_DB)
+        newSound = normalize(newSound, headroom=self.MIX_HEADROOM_DB)
 
         _log.debug(f"Adding new audio source for user {user} with length {len(newSound)}ms.")
 

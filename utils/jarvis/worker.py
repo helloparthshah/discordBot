@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from utils.jarvis import protocol
-from utils.jarvis.intents import only_the_name
+from utils.jarvis.intents import only_the_name, parse
 from utils.jarvis.wake import FRAME, SAMPLE_RATE, Detector, Models, SpeechDetector
 
 _log = logging.getLogger("jarvis.worker")
@@ -51,6 +51,9 @@ PREROLL_FRAMES = 3
 # Speech frames needed before a pause counts as the end of a request. At least
 # one must come after the detection, so the end of "Jarvis" isn't taken for one.
 MIN_SPEECH_FRAMES = 2
+# With no more speech than this after the detection, it has to be a command. Even
+# "pause" is five frames; a "question" this short is the end of "Jarvis" misheard.
+SCRAP_FRAMES = 3
 
 # Discord sends nothing while someone is silent. Once packets have been missing
 # this long, silence is filled in so that pauses exist in the audio.
@@ -136,9 +139,9 @@ class Speaker:
             self.stats["near"] += 1
         self.peak = 0.0
 
-    def step(self) -> tuple[np.ndarray, float] | None:
+    def step(self) -> tuple[np.ndarray, float, bool] | None:
         """Work through whole frames. Returns a request once one is complete,
-        with the time its speaker finished talking."""
+        with the time its speaker finished talking and whether it's only a scrap."""
         while len(self.pending) >= FRAME:
             frame, self.pending = self.pending[:FRAME], self.pending[FRAME:]
             if self.request is None:
@@ -160,7 +163,8 @@ class Speaker:
                 continue
             done = self._capture(frame)
             if done is not None:
-                return done, self.position() - self.quiet
+                return (done, self.position() - self.quiet,
+                        self.speech_after <= SCRAP_FRAMES)
         return None
 
     def _begin(self) -> None:
@@ -352,7 +356,7 @@ class Worker:
 
     def _transcribe(self) -> None:
         while True:
-            (guild, user), audio, ended = self.requests.get()
+            (guild, user), audio, ended, scrap = self.requests.get()
             began = time.monotonic()
             try:
                 text = self.transcriber(audio)
@@ -361,8 +365,12 @@ class Worker:
                 self.inbox.put((TRANSCRIBED, (guild, user), False))
                 continue
             nothing_said = only_the_name(text)
+            if scrap and not nothing_said:
+                intent = parse(text)
+                nothing_said = intent is None or intent.kind == "ask"
             self.inbox.put((TRANSCRIBED, (guild, user), nothing_said))
             if nothing_said:
+                self.stats["scraps"] += 1
                 continue
             self.send(protocol.HEARD, guild, user, json.dumps({
                 "text": text,

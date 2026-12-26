@@ -8,7 +8,7 @@ import tempfile
 import discord
 from discord import Embed, app_commands
 from discord.ext import commands
-from utils.audio_player import (play, is_playing, is_paused, remaining_ms,
+from utils.audio_player import (load_song, play, is_playing, is_paused, remaining_ms,
                                 seek as seek_source,
                                 stop_user, pause_user, resume_user)
 from utils import youtube_radio
@@ -424,9 +424,7 @@ class MusicCommands(commands.Cog):
             # responding. fetch_audio may hand back a different handle, having
             # reopened the video on a client that would actually serve it.
             song.yt = await asyncio.to_thread(fetch_audio, yt, out_file)
-            # -ac 2: the mixer can't take surround sound
-            audio = await asyncio.to_thread(AudioSegment.from_file, out_file,
-                                            parameters=["-ac", "2"])
+            audio = await asyncio.to_thread(load_song, out_file)
         finally:
             # pydub has the whole thing in memory now
             if os.path.exists(out_file):

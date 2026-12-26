@@ -88,7 +88,7 @@ def parse(heard: str) -> Intent | None:
     # The end of "Jarvis" can run into the first word: "splay", "presume" for
     # "resume". Correct it if that makes the whole thing a command.
     words = intent.text.split()
-    if len(words) > 1 and words[0].lower() in ("s", "is", "to", "this"):
+    if len(words) > 1 and re.sub(r"\W", "", words[0].lower()) in ("s", "is", "to", "this"):
         words = words[1:]
     first = re.sub(r"\W", "", words[0].lower())
     if first in ("splay", "display"):

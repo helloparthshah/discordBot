@@ -241,9 +241,10 @@ class Jarvis(commands.Cog):
     def report(self, stats: dict) -> None:
         """Counts only, to tell a missed wake word from one that never came."""
         _timing.info(
-            "last minute: up to %d talking, %d wake words (%d with nothing after), "
+            "last minute: up to %d talking, %d wake words (%d with nothing after, %d cut short), "
             "%d near misses, up to %.1fs behind, %.1fs of audio dropped",
             stats.get("talking", 0), stats.get("wakes", 0), stats.get("silent", 0),
+            stats.get("scraps", 0),
             stats.get("near", 0), stats.get("behind", 0),
             stats.get("skipped", 0) + stats["dropped"])
 
@@ -277,7 +278,9 @@ class Jarvis(commands.Cog):
             _log.error("A %s request failed: %s", intent.kind, type(exc).__name__)
             reply = "Sorry, that didn't work."
         if not reply:
-            return  # a sound is playing, or it wasn't meant for us
+            # a sound is playing, or it wasn't meant for us
+            _timing.info("%s: no spoken reply, %.1fs request", intent.kind, details["length"])
+            return
         decided = time.monotonic()
         pcm = await self.worker.speak(reply)
         if not pcm or guild_id not in self.listening:
