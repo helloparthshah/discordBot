@@ -11,6 +11,7 @@ before claiming it, and the clip cog's maintenance loop starts it again after.
 import logging
 import threading
 import time
+from typing import Callable
 
 from utils.voice_client import RECV_AVAILABLE, voice_recv
 from utils.voice_receive import (MONO_FRAME_WIDTH, SAMPLE_RATE, PacketDecoder,
@@ -25,6 +26,10 @@ DEFAULT_CLIP_SECONDS = 30
 
 buffers: dict[int, "ClipBuffer"] = {}
 _disabled: set[int] = set()
+# Guilds where something else wants each speaker's audio as it arrives, called
+# as listener(user, pcm) with 48kHz mono. It runs on the reader thread, so it
+# has to hand the audio off and return.
+_listeners: dict[int, Callable] = {}
 
 
 class ClipBuffer:
@@ -56,6 +61,13 @@ class ClipBuffer:
         pcm = to_mono(data.pcm or self.decoder.to_pcm(user.id, data) or b'')
         if not pcm:
             return
+
+        guild_id = self.voice_client.guild.id
+        listener = _listeners.get(guild_id)
+        if listener is not None:
+            listener(user, pcm)
+        if guild_id in _disabled:
+            return  # only here for the listener; keep nothing
 
         now = time.perf_counter()
         name = getattr(user, 'display_name', str(user.id))
@@ -141,10 +153,24 @@ def set_enabled(guild, enabled: bool) -> None:
     else:
         _disabled.add(guild.id)
         stop(guild)
+        start(guild.voice_client)  # carries on empty if there's a listener
 
 
 def get(guild) -> "ClipBuffer | None":
-    return buffers.get(guild.id)
+    """The buffer clips come from, or None if nothing is being kept."""
+    return buffers.get(guild.id) if is_enabled(guild) else None
+
+
+def is_receiving(guild) -> bool:
+    return guild.id in buffers
+
+
+def set_listener(guild, listener: Callable | None) -> None:
+    """Share the receiver's audio with `listener`, or stop sharing it."""
+    if listener is not None:
+        _listeners[guild.id] = listener
+    elif _listeners.pop(guild.id, None) is not None and not is_enabled(guild):
+        stop(guild)  # nothing needs the receiver any more
 
 
 def start(voice_client) -> bool:
@@ -152,7 +178,9 @@ def start(voice_client) -> bool:
     if not RECV_AVAILABLE or voice_client is None:
         return False
     guild = voice_client.guild
-    if guild.id in _disabled or guild.id in buffers:
+    if guild.id in buffers:
+        return False
+    if guild.id in _disabled and guild.id not in _listeners:
         return False
     if not isinstance(voice_client, voice_recv.VoiceRecvClient):
         return False

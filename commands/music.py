@@ -558,13 +558,16 @@ class MusicCommands(commands.Cog):
 
         await inter.followup.send(embed=embed)
 
-    @app_commands.command(name="stop", description="Stop the audio")
-    async def stop(self, inter: discord.Interaction):
-        await inter.response.defer()
+    def stop_music(self, inter: discord.Interaction):
         music_queue[inter.guild.id] = []
         # otherwise autoplay refills the queue and it never actually stops
         autoplay_on[inter.guild.id] = False
         stop_user(inter, self.generate_music_identitiy(inter))
+
+    @app_commands.command(name="stop", description="Stop the audio")
+    async def stop(self, inter: discord.Interaction):
+        await inter.response.defer()
+        self.stop_music(inter)
         await inter.followup.send('⏹  Stopped the audio')
 
     @app_commands.command(name="pause", description="Pause the audio")

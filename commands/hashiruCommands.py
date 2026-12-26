@@ -1,7 +1,10 @@
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-import requests
+
+from utils import chat_server
 
 class HashiruCommands(commands.Cog):
     def __init__(self, bot):
@@ -23,26 +26,15 @@ class HashiruCommands(commands.Cog):
     )
     async def chat(self, inter: discord.Interaction, prompt: str):
         await inter.response.defer()
-        url = "http://10.0.0.40:5678/webhook/aa1cd686-c3a6-41b7-b274-b9fce73b40fa"
-        body = {
-            "prompt": prompt,
-            "server": inter.guild.id,
-            "user": inter.user.name
-        }
-        response = requests.post(url, json=body)
-        if response.status_code == 200:
-            data = response.json()
-            if data.get("error"):
-                await inter.followup.send(f"Error: {data['error']}")
-            else:
-                # split into chunks of 2000 characters
-                response_text = data.get("response", "")
-                chunks = [response_text[i:i + 2000] for i in range(0, len(response_text), 2000)]
-                for chunk in chunks:
-                    if len(chunk) > 0:
-                        await inter.followup.send(chunk)
-        else:
-            await inter.followup.send("Error: Unable to connect to the LLM server")
+        try:
+            # in a thread: a slow or missing server would stall the whole bot
+            response_text = await asyncio.to_thread(
+                chat_server.ask, prompt, inter.guild.id, inter.user.name)
+        except chat_server.ChatError as exc:
+            return await inter.followup.send(f"Error: {exc}")
+        # split into chunks of 2000 characters
+        for i in range(0, len(response_text), 2000):
+            await inter.followup.send(response_text[i:i + 2000])
     
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):

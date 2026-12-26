@@ -21,3 +21,9 @@ youtube-search==2.1.2
 pymongo==4.9.1
 pydub==0.25.1
 ollama==0.4.5
+# /jarvis, which also needs tools/fetch_jarvis_models.py run once. openwakeword
+# isn't listed: it can't be installed on Python 3.13, see utils/jarvis/wake.py.
+numpy==2.5.5
+onnxruntime==1.32.0
+faster-whisper==1.2.1
+piper-tts==1.9.2

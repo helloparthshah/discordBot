@@ -1,3 +1,4 @@
+import asyncio
 import typing
 import discord
 from discord import app_commands
@@ -96,8 +97,8 @@ class SoundboardCommands(commands.Cog):
                 f.write(content)
         return filename
 
-    async def playUrl(self, inter: discord.Interaction, id):
-        print("received sound request")
+    def loadSound(self, id) -> AudioSegment:
+        """Blocking: may go to the database and the network."""
         filename = ""
         if not os.path.exists("sounds"):
             os.makedirs("sounds")
@@ -119,9 +120,13 @@ class SoundboardCommands(commands.Cog):
                 self.writeRawFile(filename, sound['raw_sound'])
             else:
                 filename = self.saveFile(url, id)
-        # join the voice channel and play the audio
+        return AudioSegment.from_file(filename)
 
-        await play(inter, AudioSegment.from_file(filename), inter.user.id)
+    async def playUrl(self, inter: discord.Interaction, id):
+        print("received sound request")
+        sound = await asyncio.to_thread(self.loadSound, id)
+        # join the voice channel and play the audio
+        await play(inter, sound, inter.user.id)
         print("finished sending sound")
 
     @app_commands.command(name="add_sound", description="Add a sound to the soundboard")
