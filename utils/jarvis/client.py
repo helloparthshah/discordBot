@@ -67,6 +67,11 @@ class SpeechWorker:
         self._numbers = itertools.count(1)
         self._speaking: dict[int, asyncio.Future] = {}
 
+    @property
+    def wanted(self) -> bool:
+        """Whether it's meant to be running, even if it's just crashed."""
+        return self._wanted
+
     def start(self) -> None:
         self._wanted = True
         if self.process is not None:

@@ -4,7 +4,7 @@
 
 ## Voice assistant
 
-`/jarvis enabled:true` makes the bot listen for "Jarvis" (or "Hey Jarvis") in its voice channel. It is off by default, and off again after a restart. Set it up once with:
+`/jarvis enabled:true` makes the bot listen for "Jarvis" (or "Hey Jarvis") in its voice channel. It is off by default, and each server's setting is remembered after a restart (in `data/jarvis.json`). Set it up once with:
 
     pip install -r requirements.txt
     python tools/fetch_jarvis_models.py

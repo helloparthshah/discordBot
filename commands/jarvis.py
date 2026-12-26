@@ -10,7 +10,9 @@ the receiver the assistant hears nothing, and it picks up again afterwards.
 """
 import asyncio
 import datetime
+import json
 import logging
+import os
 import re
 import time
 
@@ -31,6 +33,8 @@ _log = logging.getLogger(__name__)
 _timing = logging.getLogger("jarvis.timing")
 
 CHECK_INTERVAL = 5
+# Where it's switched on, so that survives a restart: {guild id: channel id}
+SETTINGS = client.ROOT / "data" / "jarvis.json"
 IDENTIFIER = "jarvis"
 MAX_SPOKEN = 350  # characters, about 25 seconds
 MAX_WAIT = 12  # seconds a reply waits for the one before it to finish
@@ -118,6 +122,28 @@ def speakable(text: str) -> str:
     return cut[:end + 1] if end > 0 else cut.rsplit(" ", 1)[0]
 
 
+def load_settings() -> dict[int, int]:
+    try:
+        return {int(guild): int(channel)
+                for guild, channel in json.loads(SETTINGS.read_text()).items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        _log.error("Couldn't read %s: %s", SETTINGS, exc)
+        return {}
+
+
+def save_settings(channels: dict) -> None:
+    try:
+        SETTINGS.parent.mkdir(exist_ok=True)
+        written = SETTINGS.with_suffix(".tmp")
+        written.write_text(json.dumps(
+            {str(guild): channel.id for guild, channel in channels.items()}))
+        os.replace(written, SETTINGS)
+    except OSError as exc:
+        _log.error("Couldn't save %s: %s", SETTINGS, exc)
+
+
 class _Response:
     def is_done(self) -> bool:
         return True
@@ -191,6 +217,10 @@ class Jarvis(commands.Cog):
     @check.before_loop
     async def before_check(self):
         await self.bot.wait_until_ready()
+        for guild_id, channel_id in load_settings().items():
+            self.channels.setdefault(guild_id, self.bot.get_channel(channel_id) or
+                                     self.bot.get_partial_messageable(
+                                         channel_id, guild_id=guild_id))
 
     async def _listen(self, guild: discord.Guild) -> bool:
         """Start listening in `guild` if possible. True if it's listening."""
@@ -201,6 +231,8 @@ class Jarvis(commands.Cog):
         channel = voice_client.channel
         if self.listening.get(guild.id) != channel.id:
             self._stop_listening(guild)
+            if not self.worker.wanted:
+                self.worker.start()  # not before it's needed: it's 400MB
             if not self.worker.ready:
                 return False  # still loading
             # Told before heard: nothing is passed on until the notice is up.
@@ -269,6 +301,7 @@ class Jarvis(commands.Cog):
 
         if not enabled:
             self.channels.pop(guild.id, None)
+            save_settings(self.channels)
             self._stop_listening(guild)
             if not self.channels:
                 self.worker.stop()  # gives back its memory
@@ -281,12 +314,13 @@ class Jarvis(commands.Cog):
             return await inter.followup.send(f"Jarvis isn't set up yet. Run {needed} first.")
 
         self.channels[guild.id] = inter.channel
+        save_settings(self.channels)
         self.worker.start()
         where = ("I'll post in the voice channel's chat when I start listening."
                  if guild.voice_client is not None else
                  "I'll start listening once I'm in a voice channel: use `/join`.")
         await inter.followup.send(
-            f"Jarvis **on**. {where}\nSay \"Jarvis\", then: play a song, skip, pause, "
+            f"Jarvis **on**, and I'll remember that. {where}\nSay \"Jarvis\", then: play a song, skip, pause, "
             f"resume, stop, volume 40, play the airhorn sound, clip that, or a question. "
             f"You can combine them: \"skip this and turn it down a bit\".")
 

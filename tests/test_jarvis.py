@@ -2,9 +2,11 @@
 
 Covers the parts of /jarvis that need no models, network or Discord.
 """
+import tempfile
 import types
 import unittest
 from collections import Counter
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from commands import jarvis
@@ -12,6 +14,21 @@ from commands.jarvis import ACTIONS, MAX_SPOKEN, speakable
 from utils import clip_buffer
 from utils.jarvis.intents import closest, only_the_name, parse
 from utils.voice_client import voice_recv
+
+
+class Settings(unittest.TestCase):
+    def test_remembered(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(jarvis, "SETTINGS", Path(folder) / "data" / "jarvis.json"):
+            self.assertEqual(jarvis.load_settings(), {})
+            jarvis.save_settings({1: MagicMock(id=22)})
+            self.assertEqual(jarvis.load_settings(), {1: 22})
+            jarvis.save_settings({})
+            self.assertEqual(jarvis.load_settings(), {})
+            for broken in ("", "[]", '{"a": 1}', '{"1": null}'):
+                jarvis.SETTINGS.write_text(broken)
+                with self.assertLogs(jarvis._log):
+                    self.assertEqual(jarvis.load_settings(), {})
 
 
 class Tools(unittest.IsolatedAsyncioTestCase):
