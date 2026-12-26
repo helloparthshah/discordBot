@@ -1,7 +1,8 @@
 """/jarvis: a voice assistant for whoever is talking to the bot.
 
-Say "Jarvis" and a request. Playback commands are matched directly; anything
-else goes to OpenAI, as text. The speech work is done by a separate
+Say "Jarvis" and a request. The usual ways of putting a command are matched
+directly, which is quickest. Anything else goes to OpenAI, as text, and it
+answers or picks from the same commands. The speech work is done by a separate
 process, see utils/jarvis/client.py.
 
 The audio comes from the clip buffer's receiver, so while /record or /call has
@@ -18,6 +19,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from pydub import AudioSegment
 
+from commands import music
 from commands.clip import DEFAULT_CLIP_SECONDS, WINDOW_SECONDS
 from utils import audio_player, clip_buffer, openai_chat
 from utils.jarvis import client, intents
@@ -38,11 +40,66 @@ ASK = ("You are the voice assistant in a Discord voice channel, and your reply w
        "with no markdown, lists, links or emoji. The request was transcribed from "
        "speech, so allow for misheard words. You can't look anything up, so say so if "
        "asked for live information such as weather, news or scores.\n\n"
+       "If they tell you to control the music, volume, soundboard or a clip, call "
+       "control once, listing every action the request needs in order, and write "
+       "nothing: 'stop this and play some jazz' is stop_music and then play_song. "
+       "Only do what was asked. A question about a song or an "
+       "artist wants an answer, not a tool. Never claim to have done something "
+       "without calling control, and if no action does it, say you can't.\n\n"
        "You hear whatever people say after your name, and often they are talking to "
-       "each other, not to you. Answer questions, instructions and greetings. For "
-       "anything else, such as a remark, a complaint, or the tail end of a sentence "
-       "about you ('is broken again', 'last week', 'said something funny'), reply "
-       "with only the word SKIP, and don't ask what they meant.")
+       "each other, not to you. Always respond to questions, instructions, greetings "
+       "and thanks. For anything else, such as a remark, a complaint, or the tail end of a sentence "
+       "about you ('is broken again', 'last week', 'off', 'said something funny'), reply "
+       "with only the word SKIP, and don't ask what they meant. SKIP is text for "
+       "being ignored, and has nothing to do with skipping a song.")
+
+MAX_ACTIONS = 4  # carried out for one request
+
+
+def _integer(description: str) -> dict:
+    return {"type": "integer", "description": description}
+
+
+# What the model can do: a description, parameters, and the Intent it stands for,
+# the same one as saying the command outright.
+ACTIONS = {
+    "play_song": (
+        "Find a song on YouTube and play it, or queue it if one is already playing. "
+        "For a mood or genre, choose one well-known song that fits.",
+        {"song": {"type": "string", "description": "Title and artist"}},
+        lambda song: intents.Intent("play", song)),
+    "skip_song": ("Skip the song that's playing.", {}, lambda: intents.Intent("skip")),
+    "pause_music": ("Pause the music, to carry on later.", {},
+                    lambda: intents.Intent("pause")),
+    "resume_music": ("Carry on with paused music.", {}, lambda: intents.Intent("resume")),
+    "stop_music": ("Stop the music and empty the queue.", {},
+                   lambda: intents.Intent("stop")),
+    "set_volume": ("Set the volume to an exact level.", {"level": _integer("1 to 100")},
+                   lambda level: intents.Intent("volume", number=level)),
+    "change_volume": (
+        "Make it louder or quieter than it is now.",
+        {"by": _integer("Negative for quieter. 10 is a bit, 20 is usual, 40 is a lot.")},
+        lambda by: intents.Intent("volume", number=by, relative=True)),
+    "play_sound": (
+        "Play a short sound effect from the server's soundboard.",
+        {"sound": {"type": "string", "description": "For example: airhorn"}},
+        lambda sound: intents.Intent("sound", sound)),
+    "save_clip": (
+        "Post a recording of what was just said in the voice channel.",
+        {"seconds": {"type": ["integer", "null"], "description":
+                     f"How far back, up to {WINDOW_SECONDS}. Null if they didn't say."}},
+        lambda seconds: intents.Intent("clip", number=seconds)),
+}
+# One tool that takes a list, not a tool each: given those, the model tends to
+# call one and forget the rest of "skip this and turn it down".
+CONTROL = openai_chat.tool(
+    "control", "Control the music, volume, soundboard or clips. "
+               "Only for what one of the actions does.",
+    actions={"type": "array", "description": "Everything they asked for, in order",
+             "items": {"anyOf": [
+                 openai_chat.record(description, action={"type": "string", "enum": [name]},
+                                    **parameters)
+                 for name, (description, parameters, _) in ACTIONS.items()]}})
 
 
 def speakable(text: str) -> str:
@@ -89,6 +146,7 @@ class SpokenInteraction:
         self.response = _Response()
         self.followup = _Followup(self)
         self.sent_file = False
+        self.last_song = None  # url of the last one this request asked for
         # MusicCommands.announce posts to the channel for an old interaction
         self.created_at = discord.utils.utcnow() - datetime.timedelta(hours=1)
 
@@ -165,7 +223,8 @@ class Jarvis(commands.Cog):
     async def _announce(self, guild: discord.Guild, channel) -> bool:
         notice = (f"🎙️  I'm listening for **\"Jarvis\"** in {channel.mention}. "
                   f"Only what follows it is transcribed, and I don't save audio or "
-                  f"text. Questions are sent to OpenAI as text. `/jarvis enabled:false` turns this off.")
+                  f"text. Simple commands are handled here; anything else goes to OpenAI "
+                  f"as text, with the name of the song that's playing. `/jarvis enabled:false` turns this off.")
         for target in (channel, self.channels[guild.id]):
             try:
                 await target.send(notice)
@@ -228,7 +287,8 @@ class Jarvis(commands.Cog):
                  "I'll start listening once I'm in a voice channel: use `/join`.")
         await inter.followup.send(
             f"Jarvis **on**. {where}\nSay \"Jarvis\", then: play a song, skip, pause, "
-            f"resume, stop, volume 40, play the airhorn sound, clip that, or a question.")
+            f"resume, stop, volume 40, play the airhorn sound, clip that, or a question. "
+            f"You can combine them: \"skip this and turn it down a bit\".")
 
     # --- requests --------------------------------------------------------
 
@@ -304,6 +364,26 @@ class Jarvis(commands.Cog):
     def _music(self):
         return self.bot.get_cog("MusicCommands")
 
+    def _playing(self, guild) -> str:
+        """What the model is told about the music."""
+        song = music.now_playing.get(guild.id)
+        if song is None:
+            return "No music is playing."
+        paused = audio_player.audioClients.get(guild)
+        paused = paused is not None and paused.is_paused(f"{guild.id}-music")
+        return (f"{'Paused' if paused else 'Now playing'}: {song.yt.title}, "
+                f"uploaded by {song.yt.author}.")
+
+    async def _queued(self, guild_id: int, url: str) -> None:
+        """Wait for a song that was just asked for to take its place in line."""
+        deadline = time.monotonic() + MAX_WAIT
+        while time.monotonic() < deadline:
+            current = music.now_playing.get(guild_id)
+            if any(song.url == url for song in
+                   [*music.music_queue.get(guild_id, []), *([current] if current else [])]):
+                return
+            await asyncio.sleep(0.1)
+
     def _in_background(self, coroutine, what: str) -> None:
         async def run():
             try:
@@ -318,13 +398,20 @@ class Jarvis(commands.Cog):
         return await self._play_song(spoken, intent.text)
 
     async def _play_song(self, spoken, query: str) -> str:
-        music = self._music()
+        player = self._music()
         results = await asyncio.to_thread(search, query)
         if not results:
             return "I couldn't find that song."
         # /play's coroutine lasts as long as the music does. It posts what it's
         # playing, or why it can't, in the channel.
-        self._in_background(music.play.callback(music, spoken, results[0]["url"]), "Playing a song")
+        url, before = results[0]["url"], spoken.last_song
+        spoken.last_song = url
+
+        async def play():
+            if before is not None:  # "play this and then that", in that order
+                await self._queued(spoken.guild.id, before)
+            await player.play.callback(player, spoken, url)
+        self._in_background(play(), "Playing a song")
         title = re.sub(r"[(\[].*?[)\]]", "", results[0]["title"]).split("|")[0]
         return f"Getting {speakable(title)[:80]}."
 
@@ -388,9 +475,23 @@ class Jarvis(commands.Cog):
 
     async def _do_ask(self, spoken, intent) -> str:
         try:
-            answer = await asyncio.to_thread(openai_chat.ask, ASK, intent.text)
+            answer, calls = await asyncio.to_thread(
+                openai_chat.ask, f"{ASK}\n\n{self._playing(spoken.guild)}", intent.text,
+                [CONTROL])
         except openai_chat.OpenAIError as exc:
+            if intent.song:
+                return await self._play_song(spoken, intent.song)
             return str(exc)
+        if calls:
+            actions = [action for _, arguments in calls for action in arguments["actions"]]
+            if not actions:
+                return "Sorry, I can't do that."
+            replies = []
+            for action in actions[:MAX_ACTIONS]:
+                wanted = ACTIONS[action.pop("action")][2](**action)
+                _timing.info("ask: chose %s", wanted.kind)
+                replies.append(await getattr(self, f"_do_{wanted.kind}")(spoken, wanted))
+            return " ".join(filter(None, replies))
         if answer.strip(" .\"").upper() == "SKIP":
             return ""  # people talking about Jarvis, not to it
         return speakable(answer) or "Sorry, I didn't get an answer."

@@ -7,10 +7,33 @@ import unittest
 from collections import Counter
 from unittest.mock import MagicMock, patch
 
-from commands.jarvis import MAX_SPOKEN, speakable
+from commands import jarvis
+from commands.jarvis import ACTIONS, MAX_SPOKEN, speakable
 from utils import clip_buffer
 from utils.jarvis.intents import closest, only_the_name, parse
 from utils.voice_client import voice_recv
+
+
+class Tools(unittest.IsolatedAsyncioTestCase):
+    def test_every_action_is_a_command(self):
+        for name, (_, parameters, to_intent) in ACTIONS.items():
+            intent = to_intent(**dict.fromkeys(parameters, 1))
+            self.assertTrue(hasattr(jarvis.Jarvis, f"_do_{intent.kind}"), name)
+
+    async def test_actions_run_in_order(self):
+        cog, done = MagicMock(), []
+        spoken = MagicMock()
+
+        async def record(spoken, intent):
+            done.append((intent.kind, intent.number))
+            return f"{intent.kind}."
+        cog._do_skip = cog._do_volume = record
+        calls = [("control", {"actions": [
+            {"action": "skip_song"}, {"action": "change_volume", "by": -10}]})]
+        with patch.object(jarvis.openai_chat, "ask", return_value=("", calls)):
+            reply = await jarvis.Jarvis._do_ask(cog, spoken, parse("skip it and turn it down a bit"))
+        self.assertEqual(done, [("skip", None), ("volume", -10)])
+        self.assertEqual(reply, "skip. volume.")
 
 
 class Commands(unittest.TestCase):
@@ -43,6 +66,9 @@ class Commands(unittest.TestCase):
                    text="Espresso by Sabrina Carpenter")
         self.check("play", "play Please Please Please", text="Please Please Please")
         self.check("play", "play thank you", text="thank you")
+        self.check("play", "play Sweet but Psycho", "play Stop and Stare")
+        self.check("ask", "play something chill", "play some jazz",
+                   "play Espresso and then Taste", "play Espresso and turn it up")
 
     def test_sounds(self):
         self.check("sound", "Play the airhorn sound.", "play the airhorn sound effect please",

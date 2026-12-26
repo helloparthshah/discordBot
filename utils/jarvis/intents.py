@@ -16,7 +16,7 @@ class Intent:
     text: str = ""            # what to play, or the question
     number: int | None = None  # volume level or change, or seconds to clip
     relative: bool = False    # volume: `number` is a change rather than a level
-    song: str = ""            # sound: what to search for if there's no such sound
+    song: str = ""            # what to search for if there's no such sound, or no LLM
 
 
 _UNITS = {word: n for n, word in enumerate(
@@ -56,6 +56,10 @@ _SOUND_FIRST = re.compile(r"play (?:the |a )?(?:sound ?board )?sound(?: effect)?
 _BOARD = re.compile(r"play (?:the |a |an )?(?P<x>.+?) (?:from|on) the sound ?board", re.I)
 _PLAY = re.compile(r"play (?:me )?(?:the song )?(?P<x>.+)", re.I)
 
+
+# Not a title to search for: "play something chill", "play Espresso and then Taste"
+_VAGUE = re.compile(r"(?:some|something|anything)\b|.+\b(?:and then|then play|and play"
+                    r"|and (?:turn|set|make|skip))\b", re.I)
 
 _FIRST_WORDS = ("skip", "next", "pause", "resume", "stop", "clip", "turn", "volume")
 
@@ -149,6 +153,8 @@ def _parse(heard: str) -> Intent | None:
             # "play the sound of silence" looks like a sound but is a song
             song = play["x"] if pattern is _SOUND_FIRST else ""
             return Intent("sound", match["x"], song=song)
+    if play and _VAGUE.match(play["x"]):
+        return Intent("ask", text, song=play["x"])
     if play:
         return Intent("play", play["x"])
     return Intent("ask", text)
