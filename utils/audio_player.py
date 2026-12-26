@@ -643,6 +643,15 @@ async def play(inter: discord.Interaction, sound: AudioSegment, identifier: str)
         # doing it inline stalls every other command on the bot
         await asyncio.to_thread(audioClients[guild].add_to_source_queue, sound, identifier)
 
+async def play_in(guild: discord.Guild, sound: AudioSegment, identifier: str) -> bool:
+    """Mix a sound into whatever `guild` is hearing. Unlike play() this never
+    joins a channel: False if the bot isn't in one."""
+    player = audioClients.get(guild)
+    if player is None:
+        return False
+    await asyncio.to_thread(player.add_to_source_queue, sound, identifier)
+    return True
+
 async def disconnect_voice(guild: discord.Guild) -> bool:
     """Stop the player and leave the voice channel. False if we weren't in one.
 

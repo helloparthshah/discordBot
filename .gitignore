@@ -156,3 +156,4 @@ sounds/
 *.wav
 *.mp4
 *.mov
+/models/

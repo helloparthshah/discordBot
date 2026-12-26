@@ -1,0 +1,131 @@
+"""python -m unittest tests.test_jarvis
+
+Covers the parts of /jarvis that need no models, network or Discord.
+"""
+import types
+import unittest
+from unittest.mock import MagicMock
+
+from commands.jarvis import MAX_SPOKEN, speakable
+from utils import clip_buffer
+from utils.jarvis.intents import closest, parse
+from utils.voice_client import voice_recv
+
+
+class Commands(unittest.TestCase):
+    def check(self, kind, *phrases, **fields):
+        for phrase in phrases:
+            with self.subTest(phrase):
+                intent = parse(phrase)
+                self.assertEqual(intent and intent.kind, kind)
+                for name, value in fields.items():
+                    self.assertEqual(getattr(intent, name), value)
+
+    def test_playback(self):
+        self.check("skip", "Skip this song.", "Hey Jarvis, skip.", "Next song", "play the next one")
+        self.check("pause", "Pause the music.", "pause it")
+        self.check("resume", "Resume.", "Play.", "play please", "continue playing", "unpause the song")
+        self.check("stop", "Stop.", "stop the music please", "stop playing")
+
+    def test_volume(self):
+        self.check("volume", "Set the volume to 40%.", "volume forty",
+                   "volume to forty percent", "turn it down to 40", number=40, relative=False)
+        self.check("volume", "set the volume to forty five percent", number=45)
+        self.check("volume", "set the volume to one hundred", number=100)
+        self.check("volume", "turn it up", "Louder.", "turn up the music", number=20, relative=True)
+        self.check("volume", "Turn the music down.", "quieter", number=-20, relative=True)
+
+    def test_songs(self):
+        self.check("play", "Play Espresso by Sabrina Carpenter.",
+                   "could you play Espresso by Sabrina Carpenter",
+                   text="Espresso by Sabrina Carpenter")
+        self.check("play", "play Please Please Please", text="Please Please Please")
+        self.check("play", "play thank you", text="thank you")
+
+    def test_sounds(self):
+        self.check("sound", "Play the airhorn sound.", "play the airhorn sound effect please",
+                   "play airhorn from the soundboard", text="airhorn")
+        self.check("sound", "play the sound of silence", song="the sound of silence")
+        self.assertEqual(closest("air horn", ["bruh", "Airhorn"]), "Airhorn")
+        self.assertIsNone(closest("of silence", ["bruh", "Airhorn"]))
+
+    def test_clips(self):
+        self.check("clip", "Clip that.", "clip it please", "click that")
+        self.check("clip", "clip the last 20 seconds", number=20)
+
+    def test_questions_are_not_commands(self):
+        self.check("ask", "how do I stop hiccups?", "what's the volume of a sphere",
+                   "who sings stop", "What is the capital of France?")
+
+    def test_nothing_said(self):
+        for phrase in ("", "Jarvis.", "Hey Jarvis!"):
+            self.assertIsNone(parse(phrase))
+
+
+class Spoken(unittest.TestCase):
+    def test_markup_is_not_read_out(self):
+        self.assertEqual(
+            speakable("<think>hmm</think>**Paris** is [here](https://x.y).\n- One 🎉"),
+            "Paris is here. One")
+
+    def test_long_answers_end_on_a_sentence(self):
+        short = speakable("A sentence of words. " * 50)
+        self.assertLessEqual(len(short), MAX_SPOKEN)
+        self.assertTrue(short.endswith("."))
+
+
+@unittest.skipIf(voice_recv is None, "needs discord-ext-voice-recv")
+class SharedReceiver(unittest.TestCase):
+    def setUp(self):
+        self.sink = None
+        self.guild = MagicMock(id=1)
+        client = self.client = MagicMock(spec=voice_recv.VoiceRecvClient, guild=self.guild)
+        client.is_connected.return_value = True
+        client.is_listening.side_effect = lambda: self.sink is not None
+        client.listen.side_effect = lambda sink: setattr(self, "sink", sink)
+        client.stop_listening.side_effect = lambda: setattr(self, "sink", None)
+        self.guild.voice_client = client
+        self.heard = []
+
+    def tearDown(self):
+        clip_buffer.set_listener(self.guild, None)
+        clip_buffer.set_enabled(self.guild, True)
+        clip_buffer.stop(self.guild)
+
+    def listen(self):
+        clip_buffer.set_listener(self.guild, lambda user, pcm: self.heard.append(len(pcm)))
+
+    def talk(self):
+        self.sink.write(MagicMock(id=5, display_name="p"),
+                        types.SimpleNamespace(pcm=b"\x10\x10" * 1920, packet=None))
+
+    def test_clips_and_listener_share_it(self):
+        self.listen()
+        clip_buffer.start(self.client)
+        self.talk()
+        self.assertEqual(self.heard, [1920])
+        self.assertIn("p", clip_buffer.get(self.guild).snapshot(5)[0])
+
+    def test_turning_clips_off_keeps_no_audio(self):
+        self.listen()
+        clip_buffer.start(self.client)
+        clip_buffer.set_enabled(self.guild, False)
+        self.talk()
+        self.assertEqual(len(self.heard), 1)
+        self.assertIsNone(clip_buffer.get(self.guild))
+        self.assertFalse(clip_buffer.buffers[1].tracks)
+        clip_buffer.set_listener(self.guild, None)
+        self.assertIsNone(self.sink)  # nobody needs it now
+
+    def test_recordings_and_calls_can_take_it(self):
+        self.listen()
+        clip_buffer.start(self.client)
+        self.assertTrue(clip_buffer.claim_receiver(self.guild))
+        self.client.listen(MagicMock())
+        self.assertFalse(clip_buffer.start(self.client))
+        self.client.stop_listening()
+        self.assertTrue(clip_buffer.start(self.client))
+
+
+if __name__ == "__main__":
+    unittest.main()

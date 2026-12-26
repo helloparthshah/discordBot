@@ -1,0 +1,378 @@
+"""/jarvis: a voice assistant for whoever is talking to the bot.
+
+Say "Hey Jarvis" and a request. Playback commands are matched directly; anything
+else goes to OpenAI, as text. The speech work is done by a separate
+process, see utils/jarvis/client.py.
+
+The audio comes from the clip buffer's receiver, so while /record or /call has
+the receiver the assistant hears nothing, and it picks up again afterwards.
+"""
+import asyncio
+import datetime
+import logging
+import re
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from pydub import AudioSegment
+
+from commands.clip import DEFAULT_CLIP_SECONDS, WINDOW_SECONDS
+from utils import audio_player, clip_buffer, openai_chat
+from utils.jarvis import client, intents
+from utils.voice_client import MISSING_DEPENDENCY_MESSAGE, RECV_AVAILABLE
+
+_log = logging.getLogger(__name__)
+# One line per request, with timings and never with what was said.
+_timing = logging.getLogger("jarvis.timing")
+
+CHECK_INTERVAL = 5
+IDENTIFIER = "jarvis"
+MAX_SPOKEN = 350  # characters, about 25 seconds
+
+ASK = ("You are the voice assistant in a Discord voice channel, and your reply will "
+       "be read aloud. Answer in one or two short sentences of plain spoken English, "
+       "with no markdown, lists, links or emoji. The request was transcribed from "
+       "speech, so allow for misheard words. You can't look anything up, so say so if "
+       "asked for live information such as weather, news or scores.")
+
+
+def speakable(text: str) -> str:
+    """An LLM's reply with anything that sounds wrong read aloud taken out."""
+    text = re.sub(r"<think>.*?</think>", " ", text, flags=re.S)
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"^\s*(?:[-*#>]+|\d+\.)\s+", "", text, flags=re.M)
+    text = re.sub(r"[*_`#~|]|[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text)
+    text = " ".join(text.split())
+    if len(text) <= MAX_SPOKEN:
+        return text
+    cut = text[:MAX_SPOKEN]
+    end = max(cut.rfind(mark) for mark in ".!?")
+    return cut[:end + 1] if end > 0 else cut.rsplit(" ", 1)[0]
+
+
+class _Response:
+    def is_done(self) -> bool:
+        return True
+
+    async def defer(self, **_) -> None:
+        pass
+
+
+class _Followup:
+    def __init__(self, spoken: "SpokenInteraction"):
+        self.spoken = spoken
+
+    async def send(self, content=None, *, wait=False, ephemeral=False, **kwargs):
+        self.spoken.sent_file = self.spoken.sent_file or "file" in kwargs
+        return await self.spoken.channel.send(content, **kwargs)
+
+
+class SpokenInteraction:
+    """Stands in for a discord.Interaction, so a spoken request can use the same
+    code as the slash command. Replies go to the channel /jarvis was run in."""
+
+    def __init__(self, member: discord.Member, channel):
+        self.user = member
+        self.guild = member.guild
+        self.channel = channel
+        self.response = _Response()
+        self.followup = _Followup(self)
+        self.sent_file = False
+        # MusicCommands.announce posts to the channel for an old interaction
+        self.created_at = discord.utils.utcnow() - datetime.timedelta(hours=1)
+
+
+class Jarvis(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.worker = client.SpeechWorker(self.heard)
+        self.channels: dict[int, discord.abc.Messageable] = {}  # on, by guild id
+        self.listening: dict[int, int] = {}  # guild id -> voice channel announced in
+        self.tasks: set[asyncio.Task] = set()
+        self.check.start()
+
+    async def cog_unload(self):
+        self.check.cancel()
+        for guild_id in list(self.channels):
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                self._stop_listening(guild)
+        self.channels.clear()
+        self.worker.stop()
+
+    # --- listening -------------------------------------------------------
+
+    @tasks.loop(seconds=CHECK_INTERVAL)
+    async def check(self):
+        """Listen wherever it's switched on and the bot is in a channel.
+
+        Polling, like the clip cog: it also covers the receiver coming free
+        after a recording or a call.
+        """
+        for guild_id in list(self.channels):
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            try:
+                await self._listen(guild)
+            except Exception:
+                _log.exception("Couldn't start listening in %s", guild_id)
+
+    @check.before_loop
+    async def before_check(self):
+        await self.bot.wait_until_ready()
+
+    async def _listen(self, guild: discord.Guild) -> bool:
+        """Start listening in `guild` if possible. True if it's listening."""
+        voice_client = guild.voice_client
+        if voice_client is None or not voice_client.is_connected():
+            self._stop_listening(guild)
+            return False
+        channel = voice_client.channel
+        if self.listening.get(guild.id) != channel.id:
+            self._stop_listening(guild)
+            if not self.worker.ready:
+                return False  # still loading
+            # Told before heard: nothing is passed on until the notice is up.
+            if not await self._announce(guild, channel):
+                return False
+            if guild.id not in self.channels or guild.voice_client is not voice_client \
+                    or voice_client.channel != channel:
+                return False  # changed while the notice was being sent
+            self.listening[guild.id] = channel.id
+            clip_buffer.set_listener(guild, self._listener(guild.id))
+        clip_buffer.start(voice_client)  # no-op if it's running or busy
+        return True
+
+    def _listener(self, guild_id: int):
+        def listener(user, pcm: bytes) -> None:
+            if not user.bot:
+                self.worker.feed(guild_id, user.id, pcm)
+        return listener
+
+    async def _announce(self, guild: discord.Guild, channel) -> bool:
+        notice = (f"🎙️  I'm listening for **\"Hey Jarvis\"** in {channel.mention}. "
+                  f"Only what follows it is transcribed, and I don't save audio or "
+                  f"text. Questions are sent to OpenAI as text. `/jarvis enabled:false` turns this off.")
+        for target in (channel, self.channels[guild.id]):
+            try:
+                await target.send(notice)
+                return True
+            except discord.HTTPException:
+                continue
+        _log.warning("Not listening in %s: nowhere to post the notice", guild.id)
+        return False
+
+    def _stop_listening(self, guild: discord.Guild) -> None:
+        if self.listening.pop(guild.id, None) is not None:
+            clip_buffer.set_listener(guild, None)
+            self.worker.forget(guild.id)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before, after):
+        if member.id != self.bot.user.id or before.channel == after.channel:
+            return
+        self._stop_listening(member.guild)
+        if member.guild.id in self.channels and after.channel is not None:
+            await self._listen(member.guild)
+
+    @app_commands.command(name="jarvis",
+                          description="Turn the \"Hey Jarvis\" voice assistant on or off")
+    @app_commands.describe(enabled="Leave blank to see the current setting")
+    async def jarvis(self, inter: discord.Interaction, enabled: bool = None):
+        await inter.response.defer()
+        guild = inter.guild
+        if guild is None:
+            return await inter.followup.send("This only works in a server.")
+
+        if enabled is None:
+            if guild.id not in self.channels:
+                state = "**off** here"
+            elif guild.id not in self.listening:
+                state = "**on** here, but not listening right now"
+            elif not clip_buffer.is_receiving(guild):
+                state = "**on** here, paused during a recording or call"
+            else:
+                state = "**on** here and listening"
+            return await inter.followup.send(f"Jarvis is {state}.")
+
+        if not enabled:
+            self.channels.pop(guild.id, None)
+            self._stop_listening(guild)
+            if not self.channels:
+                self.worker.stop()  # gives back its memory
+            return await inter.followup.send("Jarvis **off**. I've stopped listening.")
+
+        if not RECV_AVAILABLE:
+            return await inter.followup.send(MISSING_DEPENDENCY_MESSAGE)
+        needed = await asyncio.to_thread(client.missing)
+        if needed:
+            return await inter.followup.send(f"Jarvis isn't set up yet. Run {needed} first.")
+
+        self.channels[guild.id] = inter.channel
+        self.worker.start()
+        where = ("I'll post in the voice channel's chat when I start listening."
+                 if guild.voice_client is not None else
+                 "I'll start listening once I'm in a voice channel: use `/join`.")
+        await inter.followup.send(
+            f"Jarvis **on**. {where}\nSay \"Hey Jarvis\", then: play a song, skip, pause, "
+            f"resume, stop, volume 40, play the airhorn sound, clip that, or a question.")
+
+    # --- requests --------------------------------------------------------
+
+    def heard(self, guild_id: int, user_id: int, details: dict) -> None:
+        """A request came back from the worker. On the event loop."""
+        task = asyncio.create_task(self._answer(guild_id, user_id, details))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _answer(self, guild_id: int, user_id: int, details: dict) -> None:
+        guild = self.bot.get_guild(guild_id)
+        if guild is None or guild_id not in self.listening:
+            return
+        member = guild.get_member(user_id)
+        voice_client = guild.voice_client
+        if member is None or not member.voice or voice_client is None \
+                or member.voice.channel != voice_client.channel:
+            return
+        intent = intents.parse(details["text"])
+        if intent is None:
+            return
+
+        began = time.monotonic()
+        spoken = SpokenInteraction(member, self.channels[guild_id])
+        try:
+            reply = await getattr(self, f"_do_{intent.kind}")(spoken, intent)
+        except Exception as exc:
+            # The type only: a message could quote what was said.
+            _log.error("A %s request failed: %s", intent.kind, type(exc).__name__)
+            reply = "Sorry, that didn't work."
+        if not reply:
+            return  # the request was its own answer: a sound is playing
+        decided = time.monotonic()
+        pcm = await self.worker.speak(reply)
+        if not pcm or guild_id not in self.listening:
+            return
+        sound = AudioSegment(pcm, metadata={"channels": 2, "sample_width": 2,
+                                            "frame_rate": 48000, "frame_width": 4})
+        voiced = time.monotonic()
+        await audio_player.play_in(guild, sound, IDENTIFIER)
+        done = time.monotonic()
+        _timing.info(
+            "%s: %.2fs from end of speech to reply (pause and queue %.2f, "
+            "transcribe %.2f, act %.2f, voice %.2f)", intent.kind,
+            done - details["ended"], began - details["ended"] - details["transcribe"],
+            details["transcribe"], decided - began, voiced - decided)
+
+    def _music(self):
+        return self.bot.get_cog("MusicCommands")
+
+    def _in_background(self, coroutine, what: str) -> None:
+        async def run():
+            try:
+                await coroutine
+            except Exception as exc:
+                _log.error("%s failed: %s", what, type(exc).__name__)
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _do_play(self, spoken, intent) -> str:
+        return await self._play_song(spoken, intent.text)
+
+    async def _play_song(self, spoken, query: str) -> str:
+        music = self._music()
+        results = await asyncio.to_thread(music.search_youtube, query)
+        if not results:
+            return "I couldn't find that song."
+        link = "https://www.youtube.com" + results[0]["url_suffix"].split("&")[0]
+        # /play's coroutine lasts as long as the music does. It posts what it's
+        # playing, or why it can't, in the channel.
+        self._in_background(music.play.callback(music, spoken, link), "Playing a song")
+        title = re.sub(r"[(\[].*?[)\]]", "", results[0]["title"]).split("|")[0]
+        return f"Getting {speakable(title)[:80]}."
+
+    async def _do_sound(self, spoken, intent) -> str:
+        board = self.bot.get_cog("SoundboardCommands")
+
+        def find():
+            sounds = {row["name"]: row["_id"] for row in
+                      board.soundboardCollection.find({"server": spoken.guild.id},
+                                                      {"name": 1})}
+            return sounds.get(intents.closest(intent.text, list(sounds)))
+
+        sound = await asyncio.to_thread(find)
+        if sound is not None:
+            await board.playUrl(spoken, sound)
+            return ""
+        if intent.song:
+            return await self._play_song(spoken, intent.song)
+        return f"I don't have a sound called {intent.text}."
+
+    async def _do_skip(self, spoken, intent) -> str:
+        identifier = self._music().generate_music_identitiy(spoken)
+        if not audio_player.is_playing(spoken, identifier):
+            return "Nothing is playing."
+        audio_player.stop_user(spoken, identifier)
+        return "Skipped."
+
+    async def _do_pause(self, spoken, intent) -> str:
+        identifier = self._music().generate_music_identitiy(spoken)
+        if not audio_player.is_playing(spoken, identifier):
+            return "Nothing is playing."
+        audio_player.pause_user(spoken, identifier)
+        return "Paused."
+
+    async def _do_resume(self, spoken, intent) -> str:
+        identifier = self._music().generate_music_identitiy(spoken)
+        if not audio_player.is_paused(spoken, identifier):
+            return "Nothing is paused."
+        audio_player.resume_user(spoken, identifier)
+        return "Resuming."
+
+    async def _do_stop(self, spoken, intent) -> str:
+        self._music().stop_music(spoken)
+        return "Stopped."
+
+    async def _do_volume(self, spoken, intent) -> str:
+        level = intent.number
+        if intent.relative:
+            current = audio_player.audioVolume.get(spoken.guild, audio_player.DEFAULT_VOLUME)
+            level = max(1, min(100, current + level))
+        elif not 1 <= level <= 100:
+            return "Volume goes from one to a hundred."
+        audio_player.set_volume(spoken, level)
+        return f"Volume {level}."
+
+    async def _do_clip(self, spoken, intent) -> str:
+        clips = self.bot.get_cog("Clips")
+        seconds = max(1, min(WINDOW_SECONDS, intent.number or DEFAULT_CLIP_SECONDS))
+        await clips.clip.callback(clips, spoken, seconds)
+        return "Clipped." if spoken.sent_file else "I couldn't clip that."
+
+    async def _do_ask(self, spoken, intent) -> str:
+        try:
+            answer = await asyncio.to_thread(openai_chat.ask, ASK, intent.text)
+        except openai_chat.OpenAIError as exc:
+            return str(exc)
+        return speakable(answer) or "Sorry, I didn't get an answer."
+
+
+async def setup(bot):
+    print("Adding Jarvis")
+    if not _timing.handlers:
+        # straight to stderr, like the command log in bot.py
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("[JARVIS] %(message)s"))
+        _timing.addHandler(handler)
+        _timing.setLevel(logging.INFO)
+        _timing.propagate = False
+    await bot.add_cog(Jarvis(bot))
+
+
+async def teardown(bot):
+    print("Unloaded Jarvis")

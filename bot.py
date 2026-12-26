@@ -136,5 +136,6 @@ async def setup_hook():
     await bot.load_extension("commands.recording")
     await bot.load_extension("commands.call")
     await bot.load_extension("commands.clip")
+    await bot.load_extension("commands.jarvis")
 
 bot.run(TOKEN)
