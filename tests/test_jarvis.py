@@ -4,6 +4,7 @@ Covers the parts of /jarvis that need no models, network or Discord.
 """
 import types
 import unittest
+from collections import Counter
 from unittest.mock import MagicMock
 
 from commands.jarvis import MAX_SPOKEN, speakable
@@ -125,6 +126,27 @@ class SharedReceiver(unittest.TestCase):
         self.assertFalse(clip_buffer.start(self.client))
         self.client.stop_listening()
         self.assertTrue(clip_buffer.start(self.client))
+
+
+class FallingBehind(unittest.TestCase):
+    """A worker that's late must not mistake that for a speaker pausing."""
+
+    def test_only_real_gaps_are_filled(self):
+        try:
+            from utils.jarvis.worker import GAP, Speaker
+        except ImportError:
+            self.skipTest("needs numpy and onnxruntime")
+        models = MagicMock(quiet=(None, None, None))
+        speaker = Speaker(models, 100.0, Counter())
+        for packet in range(50):  # one second of speech
+            now = 100 + packet * 0.02
+            speaker.add(b"\x10\x10" * 960, now)
+            speaker.fill_gap(now)
+        self.assertAlmostEqual(len(speaker.pending) / 16000, 1.0, delta=0.01)
+        speaker.fill_gap(now + GAP / 2)
+        self.assertAlmostEqual(len(speaker.pending) / 16000, 1.0, delta=0.01)
+        speaker.fill_gap(now + 1)
+        self.assertAlmostEqual(len(speaker.pending) / 16000, 2.0, delta=0.01)
 
 
 if __name__ == "__main__":

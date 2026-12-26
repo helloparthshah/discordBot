@@ -1,6 +1,6 @@
 """Streaming wake word and voice activity detection, on 16kHz mono audio.
 
-This runs openWakeWord's published ONNX models directly rather than through its
+This runs openWakeWord-compatible ONNX models directly rather than through its
 Python package: the package insists on tflite-runtime, which has no build for
 Python 3.13, so it can't be listed in requirements.txt. The arithmetic follows
 its AudioFeatures class.
@@ -12,6 +12,10 @@ import onnxruntime
 
 SAMPLE_RATE = 16000
 FRAME = 1280  # 80ms, the step the wake word model was trained on
+
+# Answers to "Jarvis" and to "Hey Jarvis". openWakeWord's own model is trained
+# on "Hey Jarvis" and misses most people who say only the name.
+WAKE_MODEL = "jarvis_v1.onnx"
 
 _MEL_CONTEXT = 480     # earlier samples the spectrogram needs to join up
 _MEL_WINDOW = 76       # spectrogram rows per embedding
@@ -33,7 +37,7 @@ class Models:
     def __init__(self, directory: Path):
         self.mel = _session(directory / "melspectrogram.onnx")
         self.embedding = _session(directory / "embedding_model.onnx")
-        self.wake = _session(directory / "hey_jarvis_v0.1.onnx")
+        self.wake = _session(directory / WAKE_MODEL)
         self.vad = _session(directory / "silero_vad.onnx")
         self.wake_input = self.wake.get_inputs()[0].name
 

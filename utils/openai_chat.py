@@ -8,6 +8,8 @@ _log = logging.getLogger(__name__)
 
 URL = "https://api.openai.com/v1/responses"
 DEFAULT_MODEL = "gpt-6-luna"  # their lowest latency model; OPENAI_MODEL overrides it
+# Kept open between questions, which saves setting up a connection each time
+_session = requests.Session()
 TIMEOUT = (4, 15)  # seconds to connect, then to answer
 
 
@@ -21,7 +23,7 @@ def ask(instructions: str, question: str) -> str:
     if not key:
         raise OpenAIError("I can't answer questions until an OpenAI key is set up.")
     try:
-        response = requests.post(
+        response = _session.post(
             URL, headers={"Authorization": f"Bearer {key}"}, timeout=TIMEOUT,
             json={
                 "model": os.getenv("OPENAI_MODEL") or DEFAULT_MODEL,

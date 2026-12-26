@@ -12,6 +12,8 @@ from pathlib import Path
 MODELS = Path(__file__).resolve().parent.parent / "models"
 
 WAKE = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/"
+JARVIS = ("https://raw.githubusercontent.com/fwartner/home-assistant-wakewords-collection/"
+          "1c6d6a82947ff1367d8e5e50cc999c00943ccb9c/en/jarvis/")
 WHISPER = ("https://huggingface.co/Systran/faster-whisper-base.en/resolve/"
            "3d3d5dee26484f91867d81cb899cfcf72b96be6c/")
 VOICE = ("https://huggingface.co/rhasspy/piper-voices/resolve/"
@@ -20,8 +22,8 @@ VOICE = ("https://huggingface.co/rhasspy/piper-voices/resolve/"
 FILES = [
     ("wake", WAKE, "embedding_model.onnx",
      "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
-    ("wake", WAKE, "hey_jarvis_v0.1.onnx",
-     "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb"),
+    ("wake", JARVIS, "jarvis_v1.onnx",
+     "32171d04d3e4b6fdb8907412ab060c486a2b0a8bc6cff0703212a812b5dd5056"),
     ("wake", WAKE, "melspectrogram.onnx",
      "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f"),
     ("wake", WAKE, "silero_vad.onnx",

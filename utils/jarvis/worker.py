@@ -16,7 +16,8 @@ import queue
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -27,13 +28,14 @@ from utils.jarvis.wake import FRAME, SAMPLE_RATE, Detector, Models, SpeechDetect
 _log = logging.getLogger("jarvis.worker")
 
 FRAME_SECONDS = FRAME / SAMPLE_RATE
-WAKE_THRESHOLD = 0.7
+WAKE_THRESHOLD = 0.8
+NEAR_MISS = 0.3  # only counted, to show whether the threshold is too strict
 SPEECH_THRESHOLD = 0.5
 
 # How long a pause ends the request. Shorter answers sooner but cuts people off
 # mid-sentence.
 END_SILENCE = 0.7
-# After "Hey Jarvis", how long to wait for a request to begin.
+# After "Jarvis", how long to wait for a request to begin.
 START_TIMEOUT = 5.0
 MAX_REQUEST = 12.0
 # The wake word fires within about 100ms of the word ending, so a request run
@@ -45,18 +47,30 @@ MIN_SPEECH_FRAMES = 2
 
 # Discord sends nothing while someone is silent. Once packets have been missing
 # this long, silence is filled in so that pauses exist in the audio.
-GAP = 0.15
+GAP = 0.2
 # Silence that ends a speaker's session: long enough to flush the wake word
 # through the models, after which there's nothing worth keeping.
 FORGET_AFTER = 1.6
 # If the Pi can't keep up, skip ahead rather than answer ever later.
 MAX_BACKLOG = 2 * SAMPLE_RATE
 
+# People listened to at the same time. Each costs roughly a tenth of a core
+# while they talk, and the models release the GIL.
+LISTENERS = 3
+STATS_INTERVAL = 60
+
 
 class Speaker:
-    """One person's audio, from raw packets to a finished request."""
+    """One person's audio, from raw packets to a finished request.
 
-    def __init__(self, models: Models, now: float):
+    Time here is when the bot received the audio, never when this process got
+    round to it. Otherwise falling behind looks like the person going quiet, and
+    silence gets inserted into the middle of what they're saying.
+    """
+
+    def __init__(self, models: Models, now: float, stats: Counter):
+        self.stats = stats
+        self.peak = 0.0
         self.detector = Detector(models)
         self.models = models
         self.resample_state = None
@@ -75,6 +89,7 @@ class Speaker:
         self.pending = np.concatenate([self.pending, np.frombuffer(converted, np.int16)])
         self.last_packet = self.filled_until = now
         if self.request is None and len(self.pending) > MAX_BACKLOG:
+            self.stats["skipped"] += len(self.pending) - FRAME
             self.pending = self.pending[-FRAME:]
 
     def fill_gap(self, now: float) -> None:
@@ -88,23 +103,42 @@ class Speaker:
     def finished(self, now: float) -> bool:
         return self.request is None and now - self.last_packet > FORGET_AFTER
 
-    def step(self) -> np.ndarray | None:
-        """Work through whole frames. Returns a request once one is complete."""
+    def position(self) -> float:
+        """When the audio about to be looked at was said."""
+        return self.filled_until - len(self.pending) / SAMPLE_RATE
+
+    def close(self) -> None:
+        self._near_miss()
+
+    def _near_miss(self) -> None:
+        if NEAR_MISS < self.peak <= WAKE_THRESHOLD:
+            self.stats["near"] += 1
+        self.peak = 0.0
+
+    def step(self) -> tuple[np.ndarray, float] | None:
+        """Work through whole frames. Returns a request once one is complete,
+        with the time its speaker finished talking."""
         while len(self.pending) >= FRAME:
             frame, self.pending = self.pending[:FRAME], self.pending[FRAME:]
             if self.request is None:
-                if self.detector.score(frame) > WAKE_THRESHOLD:
+                score = self.detector.score(frame)
+                self.peak = max(self.peak, score)
+                if score > WAKE_THRESHOLD:
                     self._begin()
+                elif score < NEAR_MISS / 2:
+                    self._near_miss()
                 self.recent.append(frame)
                 if self.request is not None:
                     self.request.extend(self.recent)
                 continue
             done = self._capture(frame)
             if done is not None:
-                return done
+                return done, self.position() - self.quiet
         return None
 
     def _begin(self) -> None:
+        self.stats["wakes"] += 1
+        self.peak = 0.0
         self.request = []
         self.vad = SpeechDetector(self.models)
         self.speech_frames = 0
@@ -125,6 +159,7 @@ class Speaker:
             self._end()
             return audio
         if not started and length >= START_TIMEOUT:
+            self.stats["silent"] += 1
             self._end()
         return None
 
@@ -199,6 +234,10 @@ class Worker:
         self.requests: queue.Queue = queue.Queue()
         self.replies: queue.Queue = queue.Queue()
         self.speakers: dict[tuple[int, int], Speaker] = {}
+        self.pool = ThreadPoolExecutor(LISTENERS)
+        self.stats: Counter = Counter()
+        self.stats_due = 0.0
+        self.now = 0.0  # when the newest message was sent
 
         self.models = Models(models / "wake")
         self.transcriber = Transcriber(models / "whisper-base.en")
@@ -224,42 +263,58 @@ class Worker:
             if message[0] == protocol.SPEAK:
                 self.replies.put(message)
             else:
-                self.inbox.put((time.monotonic(), message))
+                self.inbox.put(message)
         self.inbox.put(None)
 
     def _listen(self) -> bool:
         """One pass over everyone talking. False when the bot has gone."""
         try:
-            # wake regularly while someone is mid-session, to notice they stopped
-            item = self.inbox.get(timeout=0.02 if self.speakers else None)
+            message = self.inbox.get()
             while True:
-                if item is None:
+                if message is None:
                     return False
-                self._accept(*item)
-                item = self.inbox.get_nowait()
+                self._accept(message)
+                message = self.inbox.get_nowait()
         except queue.Empty:
             pass
 
+        for speaker in self.speakers.values():
+            speaker.fill_gap(self.now)
+        ready = [key for key, speaker in self.speakers.items()
+                 if len(speaker.pending) >= FRAME]
+        for key, done in zip(ready, self.pool.map(
+                lambda key: self.speakers[key].step(), ready)):
+            if done is not None:
+                self.requests.put((key, *done))
         for key, speaker in list(self.speakers.items()):
-            speaker.fill_gap(time.monotonic())
-            request = speaker.step()
-            if request is not None:
-                backlog = len(speaker.pending) / SAMPLE_RATE
-                self.requests.put((key, request, time.monotonic() - END_SILENCE - backlog))
-            if speaker.finished(time.monotonic()):
+            if speaker.finished(self.now):
+                speaker.close()
                 del self.speakers[key]
+        self._report(len(ready))
         return True
 
-    def _accept(self, now: float, message) -> None:
-        kind, guild, user, payload = message
+    def _report(self, talking: int) -> None:
+        self.stats["talking"] = max(self.stats["talking"], talking)
+        self.stats["behind"] = max(self.stats["behind"], time.monotonic() - self.now)
+        if self.now < self.stats_due:
+            return
+        if self.stats_due:
+            stats = dict(self.stats, skipped=self.stats["skipped"] / SAMPLE_RATE)
+            self.send(protocol.STATS, payload=json.dumps(stats).encode())
+        self.stats.clear()
+        self.stats_due = self.now + STATS_INTERVAL
+
+    def _accept(self, message) -> None:
+        kind, guild, user, payload, self.now = message
         if kind == protocol.FORGET:
             for key in [key for key in self.speakers if key[0] == guild]:
                 del self.speakers[key]
         elif kind == protocol.AUDIO:
             speaker = self.speakers.get((guild, user))
             if speaker is None:
-                speaker = self.speakers[guild, user] = Speaker(self.models, now)
-            speaker.add(payload, now)
+                speaker = self.speakers[guild, user] = Speaker(
+                    self.models, self.now, self.stats)
+            speaker.add(payload, self.now)
 
     def _transcribe(self) -> None:
         while True:
@@ -272,13 +327,14 @@ class Worker:
                 continue
             self.send(protocol.HEARD, guild, user, json.dumps({
                 "text": text,
-                "ended": ended,  # monotonic is shared by every process here
+                "ended": ended,
+                "length": len(audio) / SAMPLE_RATE,
                 "transcribe": time.monotonic() - began,
             }).encode())
 
     def _speak(self) -> None:
         while True:
-            _, guild, number, payload = self.replies.get()
+            _, guild, number, payload, _ = self.replies.get()
             try:
                 pcm = self.voice(payload.decode())
             except Exception:

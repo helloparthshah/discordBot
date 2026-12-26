@@ -26,11 +26,16 @@ _log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "models"
 PACKAGES = ("numpy", "onnxruntime", "faster_whisper", "piper_tts")
-FILES = ("wake/hey_jarvis_v0.1.onnx", "wake/melspectrogram.onnx",
+FILES = ("wake/jarvis_v1.onnx", "wake/melspectrogram.onnx",
          "wake/embedding_model.onnx", "wake/silero_vad.onnx",
          "whisper-base.en/model.bin", "voice/en_US-joe-medium.onnx")
 
-MAX_QUEUED = 500  # packets, 20ms each
+# Packets, each 20ms of one person: 5 seconds of ten people talking at once
+MAX_QUEUED = 2500
+# While people talk, the worker is told the time this often, and for this long
+# afterwards: it's how it knows that someone has stopped.
+TICK = 0.05
+TICK_FOR = 8.0  # longer than the worker waits for a request to begin
 SPEAK_TIMEOUT = 20
 MAX_RESTART_DELAY = 300
 
@@ -48,8 +53,10 @@ def missing() -> str | None:
 class SpeechWorker:
     """Starts the worker process, keeps it running, and talks to it."""
 
-    def __init__(self, on_heard):
+    def __init__(self, on_heard, on_stats=lambda stats: None):
         self.on_heard = on_heard  # called on the event loop: guild, user, details
+        self.on_stats = on_stats
+        self.dropped = 0  # packets that didn't fit in the queue
         self.process: subprocess.Popen | None = None
         self.ready = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -93,7 +100,7 @@ class SpeechWorker:
         try:
             self._outbox.put_nowait(protocol.pack(protocol.AUDIO, guild, user, pcm))
         except queue.Full:
-            pass
+            self.dropped += 1
 
     def forget(self, guild: int) -> None:
         if self.ready:
@@ -122,7 +129,17 @@ class SpeechWorker:
 
     def _write(self, process: subprocess.Popen, outbox: queue.Queue) -> None:
         try:
-            while (message := outbox.get()) is not None:
+            tick_until = 0.0
+            while True:
+                try:
+                    ticking = time.monotonic() < tick_until
+                    message = outbox.get(timeout=TICK if ticking else None)
+                    if message is None:
+                        break
+                    if message[0] == protocol.AUDIO:
+                        tick_until = time.monotonic() + TICK_FOR
+                except queue.Empty:
+                    message = protocol.pack(protocol.TICK)
                 process.stdin.write(message)
                 process.stdin.flush()
         except (OSError, ValueError):
@@ -150,12 +167,15 @@ class SpeechWorker:
     def _receive(self, process, message) -> None:
         if process is not self.process:
             return
-        kind, guild, user, payload = message
+        kind, guild, user, payload, _ = message
         if kind == protocol.READY:
             self.ready = True
             _log.info("Speech worker ready after %.1fs", time.monotonic() - self._started)
         elif kind == protocol.HEARD:
             self.on_heard(guild, user, json.loads(payload))
+        elif kind == protocol.STATS:
+            dropped, self.dropped = self.dropped, 0
+            self.on_stats(json.loads(payload) | {"dropped": dropped * 0.02})
         elif kind == protocol.SPEECH:
             future = self._speaking.get(user)
             if future is not None and not future.done():

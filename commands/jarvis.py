@@ -1,6 +1,6 @@
 """/jarvis: a voice assistant for whoever is talking to the bot.
 
-Say "Hey Jarvis" and a request. Playback commands are matched directly; anything
+Say "Jarvis" and a request. Playback commands are matched directly; anything
 else goes to OpenAI, as text. The speech work is done by a separate
 process, see utils/jarvis/client.py.
 
@@ -31,12 +31,18 @@ _timing = logging.getLogger("jarvis.timing")
 CHECK_INTERVAL = 5
 IDENTIFIER = "jarvis"
 MAX_SPOKEN = 350  # characters, about 25 seconds
+MAX_WAIT = 12  # seconds a reply waits for the one before it to finish
 
 ASK = ("You are the voice assistant in a Discord voice channel, and your reply will "
        "be read aloud. Answer in one or two short sentences of plain spoken English, "
        "with no markdown, lists, links or emoji. The request was transcribed from "
        "speech, so allow for misheard words. You can't look anything up, so say so if "
-       "asked for live information such as weather, news or scores.")
+       "asked for live information such as weather, news or scores.\n\n"
+       "You hear whatever people say after your name, and often they are talking to "
+       "each other, not to you. Answer questions, instructions and greetings. For "
+       "anything else, such as a remark, a complaint, or the tail end of a sentence "
+       "about you ('is broken again', 'last week', 'said something funny'), reply "
+       "with only the word SKIP, and don't ask what they meant.")
 
 
 def speakable(text: str) -> str:
@@ -90,7 +96,8 @@ class SpokenInteraction:
 class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.worker = client.SpeechWorker(self.heard)
+        self.worker = client.SpeechWorker(self.heard, self.report)
+        self.turns: dict[int, asyncio.Lock] = {}  # one reply at a time, by guild id
         self.channels: dict[int, discord.abc.Messageable] = {}  # on, by guild id
         self.listening: dict[int, int] = {}  # guild id -> voice channel announced in
         self.tasks: set[asyncio.Task] = set()
@@ -156,7 +163,7 @@ class Jarvis(commands.Cog):
         return listener
 
     async def _announce(self, guild: discord.Guild, channel) -> bool:
-        notice = (f"🎙️  I'm listening for **\"Hey Jarvis\"** in {channel.mention}. "
+        notice = (f"🎙️  I'm listening for **\"Jarvis\"** in {channel.mention}. "
                   f"Only what follows it is transcribed, and I don't save audio or "
                   f"text. Questions are sent to OpenAI as text. `/jarvis enabled:false` turns this off.")
         for target in (channel, self.channels[guild.id]):
@@ -182,7 +189,7 @@ class Jarvis(commands.Cog):
             await self._listen(member.guild)
 
     @app_commands.command(name="jarvis",
-                          description="Turn the \"Hey Jarvis\" voice assistant on or off")
+                          description="Turn the \"Jarvis\" voice assistant on or off")
     @app_commands.describe(enabled="Leave blank to see the current setting")
     async def jarvis(self, inter: discord.Interaction, enabled: bool = None):
         await inter.response.defer()
@@ -220,7 +227,7 @@ class Jarvis(commands.Cog):
                  if guild.voice_client is not None else
                  "I'll start listening once I'm in a voice channel: use `/join`.")
         await inter.followup.send(
-            f"Jarvis **on**. {where}\nSay \"Hey Jarvis\", then: play a song, skip, pause, "
+            f"Jarvis **on**. {where}\nSay \"Jarvis\", then: play a song, skip, pause, "
             f"resume, stop, volume 40, play the airhorn sound, clip that, or a question.")
 
     # --- requests --------------------------------------------------------
@@ -230,6 +237,23 @@ class Jarvis(commands.Cog):
         task = asyncio.create_task(self._answer(guild_id, user_id, details))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    def report(self, stats: dict) -> None:
+        """Counts only, to tell a missed wake word from one that never came."""
+        _timing.info(
+            "last minute: up to %d talking, %d wake words (%d with nothing after), "
+            "%d near misses, up to %.1fs behind, %.1fs of audio dropped",
+            stats.get("talking", 0), stats.get("wakes", 0), stats.get("silent", 0),
+            stats.get("near", 0), stats.get("behind", 0),
+            stats.get("skipped", 0) + stats["dropped"])
+
+    async def _wait_for_silence(self, guild) -> None:
+        """Let the reply that's playing finish. A new one would replace it."""
+        player = audio_player.audioClients.get(guild)
+        deadline = time.monotonic() + MAX_WAIT
+        while player is not None and player.is_playing(IDENTIFIER) \
+                and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
 
     async def _answer(self, guild_id: int, user_id: int, details: dict) -> None:
         guild = self.bot.get_guild(guild_id)
@@ -253,7 +277,7 @@ class Jarvis(commands.Cog):
             _log.error("A %s request failed: %s", intent.kind, type(exc).__name__)
             reply = "Sorry, that didn't work."
         if not reply:
-            return  # the request was its own answer: a sound is playing
+            return  # a sound is playing, or it wasn't meant for us
         decided = time.monotonic()
         pcm = await self.worker.speak(reply)
         if not pcm or guild_id not in self.listening:
@@ -261,13 +285,18 @@ class Jarvis(commands.Cog):
         sound = AudioSegment(pcm, metadata={"channels": 2, "sample_width": 2,
                                             "frame_rate": 48000, "frame_width": 4})
         voiced = time.monotonic()
-        await audio_player.play_in(guild, sound, IDENTIFIER)
+        async with self.turns.setdefault(guild_id, asyncio.Lock()):
+            await self._wait_for_silence(guild)
+            waited = time.monotonic() - voiced
+            await audio_player.play_in(guild, sound, IDENTIFIER)
         done = time.monotonic()
         _timing.info(
             "%s: %.2fs from end of speech to reply (pause and queue %.2f, "
-            "transcribe %.2f, act %.2f, voice %.2f)", intent.kind,
+            "transcribe %.2f, act %.2f, voice %.2f, wait for another reply %.2f), "
+            "%.1fs request", intent.kind,
             done - details["ended"], began - details["ended"] - details["transcribe"],
-            details["transcribe"], decided - began, voiced - decided)
+            details["transcribe"], decided - began, voiced - decided,
+            waited, details["length"])
 
     def _music(self):
         return self.bot.get_cog("MusicCommands")
@@ -359,6 +388,8 @@ class Jarvis(commands.Cog):
             answer = await asyncio.to_thread(openai_chat.ask, ASK, intent.text)
         except openai_chat.OpenAIError as exc:
             return str(exc)
+        if answer.strip(" .\"").upper() == "SKIP":
+            return ""  # people talking about Jarvis, not to it
         return speakable(answer) or "Sorry, I didn't get an answer."
 
 
