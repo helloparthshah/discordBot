@@ -14,7 +14,8 @@ VOLUME_STEP = 20
 class Intent:
     kind: str                 # play, skip, pause, resume, stop, volume, sound, clip, ask,
                               # message (only ever chosen by the LLM)
-    text: str = ""            # what to play, or the question
+    text: str = ""            # what to play, or the question, or for resume, what to do
+                              # instead if nothing is paused
     number: int | None = None  # volume level or change, or seconds to clip
     relative: bool = False    # volume: `number` is a change rather than a level
     youtube: bool = False     # play: they said it's a song, so not a sound
@@ -39,7 +40,14 @@ _SKIP = re.compile(r"(?:skip|next)(?: (?:this|that|it|the|to the next))?(?: (?:s
                    r"|(?:play|go to|skip to) the next (?:song|track|one)")
 _PAUSE = re.compile(rf"pause(?: {_MUSIC})?")
 _RESUME = re.compile(rf"(?:resume|unpause|continue|keep playing)(?: playing)?(?: {_MUSIC})?"
-                     r"|play")
+                     r"|play|keep (?:going|it going)|go on|carry on"
+                     r"|start (?:it|the (?:music|song))(?: (?:again|back up))?")
+# Resume if something is paused. If not, the model works out what they meant.
+_PLAY_IT = re.compile(rf"play (?:{_MUSIC}|again)(?: again)?")
+_UNPAUSE = re.compile(rf"un pause(?: {_MUSIC})?")
+# How "unpause" is often heard, but also how "pause" can be
+_MAYBE_UNPAUSE = re.compile(rf"(?:and|on|sun) pause(?: {_MUSIC})?")
+_RESUME_HEARD_AS = ("zoom", "rezoom", "resin")
 _STOP = re.compile(rf"stop(?: playing)?(?: (?:{_MUSIC}|everything))?")
 _LEVEL = re.compile(
     rf"(?:(?:set|change|turn|put) )?(?:the |your )?(?:music )?volume(?: (?:up|down))?"
@@ -96,9 +104,20 @@ def parse(heard: str) -> Intent | None:
     # The end of "Jarvis" can run into the first word: "splay", "presume" for
     # "resume". Correct it if that makes the whole thing a command.
     words = intent.text.split()
-    if len(words) > 1 and re.sub(r"\W", "", words[0].lower()) in ("s", "is", "to", "this"):
-        words = words[1:]
+    before = ""
+    while len(words) > 1 and (word := re.sub(r"\W", "", words[0].lower())) in (
+            "s", "is", "to", "this", "lets"):
+        before, words = word, words[1:]
     first = re.sub(r"\W", "", words[0].lower())
+    if before and first == "play":
+        rest = _parse(" ".join(words))
+        # "this play is great" isn't asking for anything
+        if rest.kind == "resume" or before in ("s", "lets"):
+            return rest
+    if first in _RESUME_HEARD_AS:
+        corrected = _parse(" ".join(["resume", *words[1:]]))
+        if corrected.kind == "resume":
+            return corrected
     if first in ("splay", "display"):
         return _parse(" ".join(["play", *words[1:]]))
     for command in difflib.get_close_matches(first, _FIRST_WORDS, n=2, cutoff=0.6):
@@ -117,6 +136,12 @@ def only_the_name(heard: str) -> bool:
     return not re.search(r"[aeiouy0-9]", rest) or rest == "you"
 
 
+def is_command(heard: str) -> bool:
+    """Whether this can be carried out without asking the LLM."""
+    intent = None if only_the_name(heard) else parse(heard)
+    return intent is not None and intent.kind != "ask"
+
+
 def _parse(heard: str) -> Intent | None:
     whole = _LEAD.sub("", " ".join(heard.split())).strip(" .,!?")
     if not whole:
@@ -128,16 +153,22 @@ def _parse(heard: str) -> Intent | None:
     # Whisper can get stuck on a one-word request: "Stop Stop Stop Stop Stop"
     if re.fullmatch(r"(\w+)(?:\W+\1){3,}", text, re.I):
         text = text.split()[0]
+    elif stuck := re.fullmatch(r"(\w+(?:\W+\w+){1,2}?)(?:\W+\1){2,}", text, re.I):
+        text = stuck[1]  # "clip that clip that clip that"
     if play and text.lower() == "play" and play["x"].lower() != "please":
         return Intent("play", play["x"], youtube=named)
-    plain = re.sub(r"[,.!?]", "", text.lower())
+    plain = re.sub(r"[,.!?]", "", text.lower()).replace("un-pause", "un pause")
 
     if _SKIP.fullmatch(plain):
         return Intent("skip")
     if _PAUSE.fullmatch(plain):
         return Intent("pause")
-    if _RESUME.fullmatch(plain):
+    if _RESUME.fullmatch(plain) or _UNPAUSE.fullmatch(plain):
         return Intent("resume")
+    if _MAYBE_UNPAUSE.fullmatch(plain):
+        return Intent("resume", "pause")
+    if _PLAY_IT.fullmatch(plain) and not named:
+        return Intent("resume", text)
     if _STOP.fullmatch(plain):
         return Intent("stop")
 

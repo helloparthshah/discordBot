@@ -55,6 +55,23 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply, "skip. volume.")
 
 
+    async def test_resume(self):
+        """("play the music", paused, playing) -> what happens"""
+        for heard, paused, playing, expected in (
+                ("resume", True, True, "Resuming."), ("resume", False, False, "Nothing is paused."),
+                ("play the music", True, True, "Resuming."), ("play it", False, True, "It's already playing."),
+                ("play some music", False, False, "asked"), ("play the music", False, False, "asked"),
+                ("and pause", True, True, "Resuming."), ("and pause", False, True, "paused")):
+            cog = MagicMock(_do_ask=AsyncMock(return_value="asked"),
+                            _do_pause=AsyncMock(return_value="paused"))
+            with patch.object(jarvis, "audio_player") as player:
+                player.is_paused.return_value, player.is_playing.return_value = paused, playing
+                intent = parse(heard)
+                reply = await getattr(jarvis.Jarvis, f"_do_{intent.kind}")(cog, MagicMock(), intent) \
+                    if intent.kind == "resume" else "asked"
+                self.assertEqual(reply, expected, heard)
+                self.assertEqual(player.resume_user.called, expected == "Resuming.")
+
     async def test_sound_or_song(self):
         cog = MagicMock(_sounds=AsyncMock(return_value={"Baby": 1, "tau tau": 2, "N": 3}))
         for name in ("_do_sound", "_do_ask", "_play_song"):
@@ -150,6 +167,10 @@ class Commands(unittest.TestCase):
         self.assertEqual(closest("Rizz", ["rizz", "rizz++"]), "rizz")
         self.assertEqual(closest("rizz", ["rizz++", "rizz"]), "rizz")
 
+    def test_stuck_transcript(self):
+        self.check("clip", "clip that clip that clip that clip that")
+        self.assertEqual(parse("play Bye Bye Bye").text, "Bye Bye Bye")
+
     def test_clips(self):
         self.check("clip", "Clip that.", "clip it please", "click that", "Put that.")
         self.check("clip", "clip the last 20 seconds", number=20)
@@ -160,7 +181,8 @@ class Commands(unittest.TestCase):
 
     def test_end_of_the_wake_word_in_front(self):
         self.check("play", "Splay blinding lights", text="blinding lights")
-        self.check("resume", "Presume.", "to resume")
+        self.check("resume", "Presume.", "to resume", "Zoom", "Zoom the music", "S. Play",
+                   "Let's resume the music", "un-pause", "keep going")
         self.check("pause", "cause")
         self.check("skip", "Skit this song")
         self.check("ask", "is water wet", "top ten songs of all time", "because of what",
@@ -278,7 +300,7 @@ class FallingBehind(unittest.TestCase):
             self.skipTest("needs numpy and onnxruntime")
         speaker = Speaker(MagicMock(quiet=(None, None, None)), 0.0, Counter())
         # Loud frames are speech, and 9s are the wake word
-        speaker.detector = MagicMock(score=lambda frame: float(frame[0] == 9))
+        speaker.detector = MagicMock(score=lambda frame, positions: float(frame[0] == 9))
         vad = MagicMock(probability=lambda frame: float(frame[0] > 0))
 
         def say(*levels):
@@ -293,14 +315,24 @@ class FallingBehind(unittest.TestCase):
         self.assertIsNotNone(say(9, 1, *quiet))      # the end of the name
         self.assertIsNone(say(5, 5))                 # said while it's transcribed
         speaker.transcribed(nothing_said=True)
-        audio, _, scrap = say(*quiet)
-        self.assertTrue(scrap)
+        audio, _, longer = say(*quiet)
+        self.assertTrue(longer)
         self.assertIn(5, audio)
         self.assertIsNone(speaker.held)              # no third chance
         self.assertIsNone(say(5, 5, *quiet))
         self.assertIsNotNone(say(9, 5, 5, *quiet))   # until the name is said again
         speaker.transcribed(nothing_said=False)
         self.assertIsNone(say(5, 5, *quiet))
+        # All said before the wake word fired: sent off, not waited on
+        audio, _, longer = say(1, 2, 3, 4, 9, *quiet)
+        self.assertEqual([x for x in audio[::FRAME] if x], [3, 4, 9])
+        self.assertEqual([x for x in longer[0][::FRAME] if x], [1, 2, 3, 4, 9])
+        # Saying the name again while it's waiting starts afresh
+        speaker.transcribed(nothing_said=True)
+        self.assertIsNone(say(0, 0, 9, 9))
+        audio, _, longer = say(6, 6, 6, 6, 6, *quiet)
+        self.assertEqual([x for x in audio[::FRAME] if x], [9, 9, 6, 6, 6, 6, 6])
+        self.assertFalse(longer)
 
 
 if __name__ == "__main__":

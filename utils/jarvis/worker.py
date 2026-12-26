@@ -23,8 +23,8 @@ from pathlib import Path
 import numpy as np
 
 from utils.jarvis import protocol
-from utils.jarvis.intents import only_the_name, parse
-from utils.jarvis.wake import FRAME, SAMPLE_RATE, Detector, Models, SpeechDetector
+from utils.jarvis.intents import is_command, only_the_name
+from utils.jarvis.wake import FRAME, SAMPLE_RATE, Models, ShiftedDetector, SpeechDetector
 
 _log = logging.getLogger("jarvis.worker")
 
@@ -48,8 +48,14 @@ MAX_REQUEST = 12.0
 # the request may have begun. Start this far back, or "clip that" becomes
 # "that". It can catch the end of "Jarvis", which intents.py allows for.
 PREROLL_FRAMES = 3
-# Speech frames needed before a pause counts as the end of a request. At least
-# one must come after the detection, so the end of "Jarvis" isn't taken for one.
+# Said quickly, "Jarvis resume" can be nearly over by then. If that little turns
+# out not to be a command, it's tried again from this much further back: a
+# little, then far enough to take in the name.
+EXTRA_FRAMES = (2, 6)
+# While waiting for a request, "Jarvis" again starts afresh. Not once this much
+# has been said, as in "skip this one please, Jarvis".
+RESTART_FRAMES = 12
+# Speech frames needed before a pause counts as the end of a request.
 MIN_SPEECH_FRAMES = 2
 # With no more speech than this after the detection, it has to be a command. Even
 # "pause" is five frames; a "question" this short is the end of "Jarvis" misheard.
@@ -83,13 +89,13 @@ class Speaker:
     def __init__(self, models: Models, now: float, stats: Counter):
         self.stats = stats
         self.peak = 0.0
-        self.detector = Detector(models)
+        self.detector = ShiftedDetector(models)
         self.models = models
         self.resample_state = None
         self.pending = np.empty(0, np.int16)
         self.last_packet = now
         self.filled_until = now
-        self.recent: deque = deque(maxlen=PREROLL_FRAMES)
+        self.recent: deque = deque(maxlen=PREROLL_FRAMES + EXTRA_FRAMES[-1])
         self.request: list | None = None
         self.vad: SpeechDetector | None = None
         self.speech_frames = 0
@@ -140,38 +146,58 @@ class Speaker:
             self.stats["near"] += 1
         self.peak = 0.0
 
-    def step(self) -> tuple[np.ndarray, float, bool] | None:
+    def step(self, positions: int = 1) -> tuple[np.ndarray, float, list[np.ndarray]] | None:
         """Work through whole frames. Returns a request once one is complete,
-        with the time its speaker finished talking and whether it's only a scrap."""
+        with the time its speaker finished talking and, if it's only a scrap,
+        the same from further back."""
         while len(self.pending) >= FRAME:
             frame, self.pending = self.pending[:FRAME], self.pending[FRAME:]
+            if self.request is not None and self.speech_frames <= RESTART_FRAMES:
+                score = self.detector.score(frame, positions)
+                if score > WAKE_THRESHOLD and self.settled:
+                    self._end()
+                    self._woken(frame)
+                    continue
+                self.settled = self.settled or score < NEAR_MISS / 2
             if self.request is None:
                 if self.held is not None:
                     self.held.append(frame)
-                score = self.detector.score(frame)
+                score = self.detector.score(frame, positions)
                 self.peak = max(self.peak, score)
                 if score > WAKE_THRESHOLD:
-                    self.stats["wakes"] += 1
-                    self.events.append(protocol.WOKE)
-                    self.retried = False
-                    self._begin()
-                elif score < NEAR_MISS / 2:
+                    self._woken(frame)
+                    continue
+                if score < NEAR_MISS / 2:
                     self._near_miss()
                 self.recent.append(frame)
-                if self.request is not None:
-                    for earlier in self.recent:
-                        self._capture(earlier)
-                    self.speech_after = 0
                 continue
+            self.recent.append(frame)
             done = self._capture(frame)
             if done is not None:
+                scrap = self.speech_after <= SCRAP_FRAMES
                 return (done, self.position() - self.quiet,
-                        self.speech_after <= SCRAP_FRAMES)
+                        [np.concatenate([*self.earlier[-extra:], done])
+                         for extra in EXTRA_FRAMES] if scrap else [])
         return None
+
+    def _woken(self, frame: np.ndarray) -> None:
+        self.stats["wakes"] += 1
+        self.events.append(protocol.WOKE)
+        self.retried = False
+        self._begin()
+        self.settled = False  # the score stays high for a moment
+        recent = [*self.recent, frame]
+        self.earlier = recent[:-PREROLL_FRAMES]
+        for before in recent[-PREROLL_FRAMES:]:
+            self._capture(before)
+        self.recent.append(frame)
+        self.speech_after = 0
 
     def _begin(self) -> None:
         self.peak = 0.0
+        self.settled = True
         self.request = []
+        self.earlier: list = []  # what came before it, if that's needed
         self.vad = SpeechDetector(self.models)
         self.speech_frames = self.speech_after = 0
         self.quiet = 0.0
@@ -186,7 +212,7 @@ class Speaker:
             self.quiet += FRAME_SECONDS
 
         length = len(self.request) * FRAME_SECONDS
-        started = self.speech_frames >= MIN_SPEECH_FRAMES and self.speech_after
+        started = self.speech_frames >= MIN_SPEECH_FRAMES
         if started and (self.quiet >= END_SILENCE or length >= MAX_REQUEST):
             audio = np.concatenate(self.request)
             self._end()
@@ -201,7 +227,6 @@ class Speaker:
 
     def _end(self) -> None:
         self.request = self.vad = None
-        self.recent.clear()
         self.detector.reset()
 
 
@@ -318,8 +343,10 @@ class Worker:
             speaker.fill_gap(self.now)
         ready = [key for key, speaker in self.speakers.items()
                  if len(speaker.pending) >= FRAME]
+        # Everyone here has been talking in the last second or two
+        positions = 4 if len(self.speakers) <= 2 else 2 if len(self.speakers) <= 4 else 1
         for key, done in zip(ready, self.pool.map(
-                lambda key: self.speakers[key].step(), ready)):
+                lambda key: self.speakers[key].step(positions), ready)):
             if done is not None:
                 self.requests.put((key, *done))
         for (guild, user), speaker in self.speakers.items():
@@ -362,18 +389,19 @@ class Worker:
 
     def _transcribe(self) -> None:
         while True:
-            (guild, user), audio, ended, scrap = self.requests.get()
+            (guild, user), audio, ended, longer = self.requests.get()
             began = time.monotonic()
             try:
                 text = self.transcriber(audio)
+                for audio_before in longer:
+                    if is_command(text):
+                        break
+                    text = self.transcriber(audio_before)
             except Exception:
                 _log.exception("Couldn't transcribe a request")
                 self.inbox.put((TRANSCRIBED, (guild, user), False))
                 continue
-            nothing_said = only_the_name(text)
-            if scrap and not nothing_said:
-                intent = parse(text)
-                nothing_said = intent is None or intent.kind == "ask"
+            nothing_said = not is_command(text) if longer else only_the_name(text)
             self.inbox.put((TRANSCRIBED, (guild, user), nothing_said))
             if nothing_said:
                 self.stats["scraps"] += 1

@@ -83,6 +83,33 @@ class Detector:
             None, {self.models.wake_input: self.embeddings[None]})[0].item())
 
 
+class ShiftedDetector:
+    """The best score from several detectors, each starting its blocks at a
+    different point.
+
+    The model's answer can swing from 0 to 1 for the same "Jarvis" depending on
+    where the 80ms blocks fall. Each extra position costs as much as the first.
+    """
+
+    def __init__(self, models: Models):
+        self.models = models
+        self.reset()
+
+    def reset(self) -> None:
+        self.previous = np.zeros(FRAME, np.int16)
+        self.detectors: dict[int, Detector] = {}
+
+    def score(self, frame: np.ndarray, positions: int = 1) -> float:
+        audio = np.concatenate([self.previous, frame])
+        self.previous = frame
+        shifts = range(0, FRAME, FRAME // positions)
+        # One that's dropped has a gap in what it heard, so it starts again
+        self.detectors = {shift: self.detectors.get(shift) or Detector(self.models)
+                          for shift in shifts}
+        return max(detector.score(audio[FRAME - shift:2 * FRAME - shift])
+                   for shift, detector in self.detectors.items())
+
+
 class SpeechDetector:
     """Is this 80ms frame speech? Silero VAD, stateful per speaker."""
 

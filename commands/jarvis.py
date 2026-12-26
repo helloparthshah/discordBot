@@ -555,6 +555,12 @@ class Jarvis(commands.Cog):
     async def _do_resume(self, spoken, intent) -> str:
         identifier = self._music().generate_music_identitiy(spoken)
         if not audio_player.is_paused(spoken, identifier):
+            if intent.text == "pause":
+                return await self._do_pause(spoken, intent)
+            if audio_player.is_playing(spoken, identifier):
+                return "It's already playing."
+            if intent.text:  # "play the music", with none to carry on with
+                return await self._do_ask(spoken, intents.Intent("ask", intent.text))
             return "Nothing is paused."
         audio_player.resume_user(spoken, identifier)
         return "Resuming."
