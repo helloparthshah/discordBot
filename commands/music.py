@@ -2,8 +2,7 @@ import asyncio
 from io import BytesIO
 import typing
 import requests
-from youtube_search import YoutubeSearch
-from utils.youtube_client import fetch_audio, open_video
+from utils.youtube_client import NoPlayableStream, fetch_audio, open_video, search
 import os
 import tempfile
 import discord
@@ -127,8 +126,6 @@ class MusicQueueSong:
     def __init__(self, url, requester: discord.abc.User = None):
         self.url = url
         self.requester = requester
-        # Which client YouTube will serve is a coin toss that changes minute to
-        # minute, so this retries across a couple of them — see utils/youtube_client.
         self.yt = open_video(url)
 
 
@@ -301,15 +298,14 @@ class MusicCommands(commands.Cog):
         string_option_input = current
         if not string_option_input or len(string_option_input) < 3:
             return []
-        results = self.search_youtube(string_option_input)
-        print(results)
-        choices = []
-        for result in results:
-            clean_url_suffix = result['url_suffix'].split('&')[0]
-            choices.append(
-                app_commands.Choice[str](name=result['title'],
-                                         value='https://www.youtube.com'+clean_url_suffix))
-        return choices
+        # in a thread: this runs on every keystroke, and blocks for a second
+        try:
+            results = await asyncio.to_thread(search, string_option_input)
+        except NoPlayableStream:
+            return []
+        # Discord refuses the whole list if any name is over 100 characters
+        return [app_commands.Choice[str](name=result['title'][:100], value=result['url'])
+                for result in results]
     
     @app_commands.command(name="play", description="play a song!")
     @app_commands.describe(
@@ -328,8 +324,10 @@ class MusicCommands(commands.Cog):
 
             # check if link is a youtube link
             if "youtube.com" not in link:
-                suffix = self.search_youtube(link)[0]['url_suffix'].split('&')[0]
-                link = 'https://www.youtube.com' + suffix
+                results = await asyncio.to_thread(search, link)
+                if not results:
+                    return await inter.followup.send(f"I couldn't find {link!r}.")
+                link = results[0]['url']
 
             song = await asyncio.to_thread(build_song, link, inter.user)
             music_queue[inter.guild.id] = music_queue.get(inter.guild.id, [])
@@ -426,7 +424,9 @@ class MusicCommands(commands.Cog):
             # responding. fetch_audio may hand back a different handle, having
             # reopened the video on a client that would actually serve it.
             song.yt = await asyncio.to_thread(fetch_audio, yt, out_file)
-            audio = await asyncio.to_thread(AudioSegment.from_file, out_file)
+            # -ac 2: the mixer can't take surround sound
+            audio = await asyncio.to_thread(AudioSegment.from_file, out_file,
+                                            parameters=["-ac", "2"])
         finally:
             # pydub has the whole thing in memory now
             if os.path.exists(out_file):
@@ -519,9 +519,6 @@ class MusicCommands(commands.Cog):
         if view is not None:
             await view.refresh()
         await inter.followup.send(f"⏩  Jumped to `{format_duration(landed / 1000)}`")
-
-    def search_youtube(self, query):
-        return YoutubeSearch(query, max_results=5).to_dict()
 
     @app_commands.command(name="queue", description="Show the current queue")
     async def queue(self, inter: discord.Interaction):

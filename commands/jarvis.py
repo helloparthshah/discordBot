@@ -21,6 +21,7 @@ from pydub import AudioSegment
 from commands.clip import DEFAULT_CLIP_SECONDS, WINDOW_SECONDS
 from utils import audio_player, clip_buffer, openai_chat
 from utils.jarvis import client, intents
+from utils.youtube_client import search
 from utils.voice_client import MISSING_DEPENDENCY_MESSAGE, RECV_AVAILABLE
 
 _log = logging.getLogger(__name__)
@@ -286,13 +287,12 @@ class Jarvis(commands.Cog):
 
     async def _play_song(self, spoken, query: str) -> str:
         music = self._music()
-        results = await asyncio.to_thread(music.search_youtube, query)
+        results = await asyncio.to_thread(search, query)
         if not results:
             return "I couldn't find that song."
-        link = "https://www.youtube.com" + results[0]["url_suffix"].split("&")[0]
         # /play's coroutine lasts as long as the music does. It posts what it's
         # playing, or why it can't, in the channel.
-        self._in_background(music.play.callback(music, spoken, link), "Playing a song")
+        self._in_background(music.play.callback(music, spoken, results[0]["url"]), "Playing a song")
         title = re.sub(r"[(\[].*?[)\]]", "", results[0]["title"]).split("|")[0]
         return f"Getting {speakable(title)[:80]}."
 
