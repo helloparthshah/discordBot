@@ -42,22 +42,28 @@ MAX_WAIT = 12  # seconds a reply waits for the one before it to finish
 ASK = ("You are the voice assistant in a Discord voice channel, and your reply will "
        "be read aloud. Answer in one or two short sentences of plain spoken English, "
        "with no markdown, lists, links or emoji. The request was transcribed from "
-       "speech, so allow for misheard words. You can't look anything up, so say so if "
-       "asked for live information such as weather, news or scores.\n\n"
-       "If they tell you to control the music, volume, soundboard or a clip, call "
-       "control once, listing every action the request needs in order, and write "
+       "speech, so allow for misheard words. Search the web, once, when the answer "
+       "depends on recent or live information such as weather, news or scores, and "
+       "otherwise answer from what you know. Never read out links or sources. "
+       "Everyone in the call hears your reply, so 'say hi to everyone' is answered "
+       "with 'Hi everyone!' and 'flip a coin' with heads or tails, not control. If "
+       "you need to know where they are, ask.\n\n"
+       "If they tell you to control the music, volume, soundboard or a clip, or to "
+       "post a message, call control once, listing every action the request needs in order, and write "
        "nothing: 'stop this and play some jazz' is stop_music and then play_song. "
        "Only do what was asked. A question about a song or an "
        "artist wants an answer, not a tool. Never claim to have done something "
        "without calling control, and if no action does it, say you can't.\n\n"
        "You hear whatever people say after your name, and often they are talking to "
        "each other, not to you. Always respond to questions, instructions, greetings "
-       "and thanks. For anything else, such as a remark, a complaint, or the tail end of a sentence "
-       "about you ('is broken again', 'last week', 'off', 'said something funny'), reply "
-       "with only the word SKIP, and don't ask what they meant. SKIP is text for "
+       "and thanks. For anything else, such as a remark, a complaint, or the tail "
+       "end of a sentence about you ('is broken again', 'last week', 'off', 'said "
+       "something funny'), reply with only the word SKIP, and don't ask what they meant. SKIP is text for "
        "being ignored, and has nothing to do with skipping a song.")
 
 MAX_ACTIONS = 4  # carried out for one request
+MAX_SOURCES = 3  # links posted with an answer from the web
+MAX_MESSAGE = 1500  # characters
 
 
 def _integer(description: str) -> dict:
@@ -93,11 +99,19 @@ ACTIONS = {
         {"seconds": {"type": ["integer", "null"], "description":
                      f"How far back, up to {WINDOW_SECONDS}. Null if they didn't say."}},
         lambda seconds: intents.Intent("clip", number=seconds)),
+    "send_message": (
+        "Post a text message in one of the server's channels. Only when they ask for "
+        "something to be sent, posted or written there.",
+        {"channel": {"type": ["string", "null"], "description":
+                     "The channel's name. Null if they didn't say which."},
+         "message": {"type": "string", "description":
+                     "What to post: their words tidied up, or what they asked you to write"}},
+        lambda channel, message: intents.Intent("message", message, channel=channel or "")),
 }
 # One tool that takes a list, not a tool each: given those, the model tends to
 # call one and forget the rest of "skip this and turn it down".
 CONTROL = openai_chat.tool(
-    "control", "Control the music, volume, soundboard or clips. "
+    "control", "Control the music, volume, soundboard or clips, or post a message. "
                "Only for what one of the actions does.",
     actions={"type": "array", "description": "Everything they asked for, in order",
              "items": {"anyOf": [
@@ -115,6 +129,7 @@ def speakable(text: str) -> str:
     text = re.sub(r"^\s*(?:[-*#>]+|\d+\.)\s+", "", text, flags=re.M)
     text = re.sub(r"[*_`#~|]|[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text)
     text = " ".join(text.split())
+    text = re.sub(r" ([.,!?])", r"\1", text)  # left by a citation taken out
     if len(text) <= MAX_SPOKEN:
         return text
     cut = text[:MAX_SPOKEN]
@@ -256,7 +271,8 @@ class Jarvis(commands.Cog):
         notice = (f"🎙️  I'm listening for **\"Jarvis\"** in {channel.mention}. "
                   f"Only what follows it is transcribed, and I don't save audio or "
                   f"text. Simple commands are handled here; anything else goes to OpenAI "
-                  f"as text, with the name of the song that's playing. `/jarvis enabled:false` turns this off.")
+                  f"as text, with the name of the song that's playing, and it may search "
+                  f"the web. `/jarvis enabled:false` turns this off.")
         for target in (channel, self.channels[guild.id]):
             try:
                 await target.send(notice)
@@ -507,11 +523,38 @@ class Jarvis(commands.Cog):
         await clips.clip.callback(clips, spoken, seconds)
         return "Clipped." if spoken.sent_file else "I couldn't clip that."
 
+    async def _do_message(self, spoken, intent) -> str:
+        """Only where the person asking could post it themselves, under their
+        name and without pinging anyone: everyone in the call can use this."""
+        def allowed(channel) -> bool:
+            return all(rights.view_channel and rights.send_messages for rights in
+                       (channel.permissions_for(spoken.user),
+                        channel.permissions_for(spoken.guild.me)))
+
+        channels = {channel.name: channel for channel in
+                    [*spoken.guild.voice_channels, *spoken.guild.text_channels]
+                    if allowed(channel)}
+        if intent.channel:
+            channel = channels.get(intents.closest(intent.channel, list(channels)))
+            if channel is None:
+                return f"I can't find a channel called {intent.channel} that you can post in."
+        else:
+            channel = next((one for one in channels.values()
+                            if one.id == spoken.channel.id), None)
+            if channel is None:
+                return "Which channel should I post that in?"
+        name = discord.utils.escape_markdown(spoken.user.display_name)
+        await channel.send(f"💬  **{name}** (via Jarvis): {intent.text[:MAX_MESSAGE]}",
+                           allowed_mentions=discord.AllowedMentions.none())
+        return f"Sent to {speakable(re.sub(r'[-_]', ' ', channel.name))}."
+
     async def _do_ask(self, spoken, intent) -> str:
         try:
-            answer, calls = await asyncio.to_thread(
-                openai_chat.ask, f"{ASK}\n\n{self._playing(spoken.guild)}", intent.text,
-                [CONTROL])
+            answer, calls, sources = await asyncio.to_thread(
+                openai_chat.ask,
+                f"{ASK}\n\nIt is {datetime.datetime.now():%A %d %B %Y, %H:%M}. "
+                f"{self._playing(spoken.guild)}", intent.text,
+                [CONTROL, openai_chat.WEB_SEARCH])
         except openai_chat.OpenAIError as exc:
             if intent.song:
                 return await self._play_song(spoken, intent.song)
@@ -528,6 +571,13 @@ class Jarvis(commands.Cog):
             return " ".join(filter(None, replies))
         if answer.strip(" .\"").upper() == "SKIP":
             return ""  # people talking about Jarvis, not to it
+        if sources:
+            links = " · ".join(f"[{re.sub(r'[][]', '', title)[:80]}](<{url}>)"
+                               for title, url in sources[:MAX_SOURCES])
+            try:
+                await spoken.channel.send(f"🔎  {links}")
+            except discord.HTTPException:
+                _log.warning("Couldn't post an answer's sources")
         return speakable(answer) or "Sorry, I didn't get an answer."
 
 

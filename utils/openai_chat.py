@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+from typing import NamedTuple
 
 import requests
 
@@ -12,6 +13,17 @@ DEFAULT_MODEL = "gpt-6-luna"  # their lowest latency model; OPENAI_MODEL overrid
 # Kept open between questions, which saves setting up a connection each time
 _session = requests.Session()
 TIMEOUT = (4, 15)  # seconds to connect, then to answer
+
+
+# OpenAI does the searching. About a cent each, and it adds a few seconds.
+WEB_SEARCH = {"type": "web_search", "search_context_size": "low"}
+MAX_SEARCHES = 2  # for one question
+
+
+class Answer(NamedTuple):
+    text: str  # without its citations
+    calls: list[tuple[str, dict]]  # calls to our tools as (name, arguments)
+    sources: list[tuple[str, str]]  # web pages it cites as (title, url)
 
 
 class OpenAIError(Exception):
@@ -31,12 +43,29 @@ def tool(name: str, description: str, **parameters: dict) -> dict:
             "strict": True, "parameters": record(description, **parameters)}
 
 
-def ask(instructions: str, question: str,
-        tools: list[dict] = ()) -> tuple[str, list[tuple[str, dict]]]:
-    """The answer, and any calls to `tools` as (name, arguments), in order.
+def _read(output: list[dict]) -> Answer:
+    text, calls, sources = "", [], {}
+    for item in output:
+        if item.get("type") == "function_call":
+            calls.append((item["name"], json.loads(item["arguments"])))
+        elif item.get("type") == "message":
+            for part in item.get("content", []):
+                if part.get("type") != "output_text":
+                    continue
+                piece = part["text"]
+                cited = [note for note in part.get("annotations", [])
+                         if note.get("type") == "url_citation"]
+                for note in cited:
+                    sources.setdefault(note["url"], note.get("title") or note["url"])
+                # From the end, so the positions before it stay right
+                for note in sorted(cited, key=lambda note: -note["start_index"]):
+                    piece = piece[:note["start_index"]] + piece[note["end_index"]:]
+                text += piece
+    return Answer(text, calls, [(title, url) for url, title in sources.items()])
 
-    Blocking: call it from a worker thread. Needs OPENAI_API_KEY in .env.
-    """
+
+def ask(instructions: str, question: str, tools: list[dict] = ()) -> Answer:
+    """Blocking: call it from a worker thread. Needs OPENAI_API_KEY in .env."""
     key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not key:
         raise OpenAIError("I can't answer questions until an OpenAI key is set up.")
@@ -48,6 +77,7 @@ def ask(instructions: str, question: str,
                 "instructions": instructions,
                 "input": question,
                 "tools": list(tools),
+                "max_tool_calls": MAX_SEARCHES,  # only counts OpenAI's own tools
                 # Someone is waiting to hear it, but with none at all it picks the
                 # wrong tool now and then. This adds about 0.1s.
                 "reasoning": {"effort": "low"},
@@ -64,14 +94,8 @@ def ask(instructions: str, question: str,
         code = error.get("code") if isinstance(error, dict) else None
         _log.error("OpenAI refused a request: %s %s", response.status_code, code)
         raise OpenAIError("Sorry, OpenAI wouldn't answer that request.")
-    output = data.get("output", [])
-    text = "".join(part.get("text", "")
-                   for item in output if item.get("type") == "message"
-                   for part in item.get("content", []) if part.get("type") == "output_text")
     try:
-        calls = [(item["name"], json.loads(item["arguments"]))
-                 for item in output if item.get("type") == "function_call"]
-    except ValueError:  # cut off part way
-        _log.error("OpenAI sent a tool call that couldn't be read")
+        return _read(data.get("output", []))
+    except (ValueError, KeyError):  # a tool call cut off part way
+        _log.error("OpenAI sent a reply that couldn't be read")
         raise OpenAIError("Sorry, I didn't get that.") from None
-    return text, calls

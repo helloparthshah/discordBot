@@ -7,12 +7,13 @@ import types
 import unittest
 from collections import Counter
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from commands import jarvis
 from commands.jarvis import ACTIONS, MAX_SPOKEN, speakable
 from utils import clip_buffer
-from utils.jarvis.intents import closest, only_the_name, parse
+from utils.openai_chat import Answer, _read
+from utils.jarvis.intents import Intent, closest, only_the_name, parse
 from utils.voice_client import voice_recv
 
 
@@ -47,10 +48,49 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         cog._do_skip = cog._do_volume = record
         calls = [("control", {"actions": [
             {"action": "skip_song"}, {"action": "change_volume", "by": -10}]})]
-        with patch.object(jarvis.openai_chat, "ask", return_value=("", calls)):
+        with patch.object(jarvis.openai_chat, "ask", return_value=Answer("", calls, [])):
             reply = await jarvis.Jarvis._do_ask(cog, spoken, parse("skip it and turn it down a bit"))
         self.assertEqual(done, [("skip", None), ("volume", -10)])
         self.assertEqual(reply, "skip. volume.")
+
+
+    async def test_messages_go_only_where_the_speaker_can_post(self):
+        def channel(name, id, *cannot_post):
+            made = MagicMock(id=id, send=AsyncMock())
+            made.name = name
+            made.permissions_for = lambda who: MagicMock(
+                view_channel=True, send_messages=who not in cannot_post)
+            return made
+        speaker = MagicMock(display_name="Al*ex")
+        guild = MagicMock(voice_channels=[])
+        general, staff = channel("\U0001f4ac-general", 1), channel("staff", 2, speaker)
+        muted = channel("news", 3, guild.me)
+        guild.text_channels = [general, staff, muted]
+        spoken = MagicMock(user=speaker, guild=guild, channel=general)
+
+        async def send(where):
+            return await jarvis.Jarvis._do_message(
+                None, spoken, Intent("message", "hi @everyone", channel=where))
+        self.assertEqual(await send("General"), "Sent to general.")
+        await send("")
+        self.assertEqual(general.send.await_count, 2)
+        self.assertIn("Al\\*ex", general.send.await_args.args[0])
+        self.assertFalse(general.send.await_args.kwargs["allowed_mentions"].everyone)
+        for where in ("staff", "news", "nowhere"):
+            self.assertIn("can't find", await send(where))
+        staff.send.assert_not_awaited()
+        spoken.channel = staff
+        self.assertIn("Which channel", await send(""))
+
+    def test_citations_are_taken_out(self):
+        text = "They won ([a](http://a)). Again ([b](http://b))"
+        notes = [{"type": "url_citation", "url": f"http://{name}", "title": name,
+                  "start_index": text.index(f"([{name}"),
+                  "end_index": text.index(f"([{name}") + 15} for name in "ab"]
+        answer = _read([{"type": "message", "content": [
+            {"type": "output_text", "text": text, "annotations": notes}]}])
+        self.assertEqual(answer.text, "They won . Again ")
+        self.assertEqual(answer.sources, [("a", "http://a"), ("b", "http://b")])
 
 
 class Commands(unittest.TestCase):

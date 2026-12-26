@@ -12,10 +12,12 @@ VOLUME_STEP = 20
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str                 # play, skip, pause, resume, stop, volume, sound, clip, ask
+    kind: str                 # play, skip, pause, resume, stop, volume, sound, clip, ask,
+                              # message (only ever chosen by the LLM)
     text: str = ""            # what to play, or the question
     number: int | None = None  # volume level or change, or seconds to clip
     relative: bool = False    # volume: `number` is a change rather than a level
+    channel: str = ""         # message: where, or empty for the usual one
     song: str = ""            # what to search for if there's no such sound, or no LLM
 
 
