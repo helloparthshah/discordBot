@@ -561,7 +561,8 @@ class AudioPlayer(threading.Thread):
             _log.info(f"Changing pitch to {newPitch}x")
             self.pitch = newPitch
     
-    def add_to_source_queue(self, newSound: AudioSegment, user: str):
+    def add_to_source_queue(self, newSound: AudioSegment, user: str,
+                            headroom: float = MIX_HEADROOM_DB):
         """Hand a source to the mixer, replacing whatever that identifier was
         already playing.
 
@@ -571,7 +572,7 @@ class AudioPlayer(threading.Thread):
         newSound = (newSound.set_frame_rate(self.SAMPLING_RATE)
                             .set_channels(self.CHANNELS)
                             .set_sample_width(self.SAMPLE_WIDTH))
-        newSound = normalize(newSound, headroom=self.MIX_HEADROOM_DB)
+        newSound = normalize(newSound, headroom=headroom)
 
         _log.debug(f"Adding new audio source for user {user} with length {len(newSound)}ms.")
 
@@ -681,13 +682,14 @@ async def play(inter: discord.Interaction, sound: AudioSegment, identifier: str)
         # doing it inline stalls every other command on the bot
         await asyncio.to_thread(audioClients[guild].add_to_source_queue, sound, identifier)
 
-async def play_in(guild: discord.Guild, sound: AudioSegment, identifier: str) -> bool:
+async def play_in(guild: discord.Guild, sound: AudioSegment, identifier: str,
+                  headroom: float = AudioPlayer.MIX_HEADROOM_DB) -> bool:
     """Mix a sound into whatever `guild` is hearing. Unlike play() this never
     joins a channel: False if the bot isn't in one."""
     player = audioClients.get(guild)
     if player is None:
         return False
-    await asyncio.to_thread(player.add_to_source_queue, sound, identifier)
+    await asyncio.to_thread(player.add_to_source_queue, sound, identifier, headroom)
     return True
 
 async def disconnect_voice(guild: discord.Guild) -> bool:

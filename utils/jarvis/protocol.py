@@ -11,6 +11,8 @@ order, so once one stamped T has been read, nothing older is still on its way.
   worker -> bot   READY   models are loaded
                   HEARD   JSON: what was said after the wake word, and timings
                   SPEECH  48kHz stereo PCM answering a SPEAK (empty if it failed)
+                  WOKE    someone just said the wake word
+                  MISSED  they did, but nothing was heard after it
                   STATS   JSON: how the last minute of listening went
 """
 import struct
@@ -18,7 +20,7 @@ import time
 
 HEADER = struct.Struct("<BQQdI")  # kind, guild id, user id, time, payload length
 
-AUDIO, TICK, FORGET, SPEAK, READY, HEARD, SPEECH, STATS = range(8)
+AUDIO, TICK, FORGET, SPEAK, READY, HEARD, SPEECH, STATS, WOKE, MISSED = range(10)
 
 
 def pack(kind: int, guild: int = 0, user: int = 0, payload: bytes = b"") -> bytes:

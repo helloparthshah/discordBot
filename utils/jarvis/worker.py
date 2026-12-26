@@ -98,6 +98,7 @@ class Speaker:
         # What came after a request that's still being transcribed
         self.held: deque | None = None
         self.retried = False
+        self.events: list[int] = []  # WOKE and MISSED, for the bot to be told
 
     def add(self, pcm: bytes, now: float) -> None:
         converted, self.resample_state = audioop.ratecv(
@@ -151,6 +152,7 @@ class Speaker:
                 self.peak = max(self.peak, score)
                 if score > WAKE_THRESHOLD:
                     self.stats["wakes"] += 1
+                    self.events.append(protocol.WOKE)
                     self.retried = False
                     self._begin()
                 elif score < NEAR_MISS / 2:
@@ -193,6 +195,7 @@ class Speaker:
             return audio
         if not started and length >= START_TIMEOUT:
             self.stats["silent"] += 1
+            self.events.append(protocol.MISSED)
             self._end()
         return None
 
@@ -319,6 +322,9 @@ class Worker:
                 lambda key: self.speakers[key].step(), ready)):
             if done is not None:
                 self.requests.put((key, *done))
+        for (guild, user), speaker in self.speakers.items():
+            while speaker.events:
+                self.send(speaker.events.pop(0), guild, user)
         for key, speaker in list(self.speakers.items()):
             if speaker.finished(self.now):
                 speaker.close()

@@ -20,6 +20,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from pydub import AudioSegment
+from pydub.generators import Sine
 
 from commands import music
 from commands.clip import DEFAULT_CLIP_SECONDS, WINDOW_SECONDS
@@ -137,6 +138,18 @@ def speakable(text: str) -> str:
     return cut[:end + 1] if end > 0 else cut.rsplit(" ", 1)[0]
 
 
+def _notes(*pitches: int) -> AudioSegment:
+    sound = AudioSegment.empty()
+    for pitch in pitches:
+        sound += Sine(pitch, sample_rate=48000).to_audio_segment(90).fade_in(8).fade_out(50)
+    return sound
+
+
+# Rising: heard the name, go on. Falling: not doing anything about it.
+LISTENING, IGNORING = _notes(660, 990), _notes(520, 390)
+CHIME_HEADROOM = 18.0  # dB, so it's well under the music
+
+
 def load_settings() -> dict[int, int]:
     try:
         return {int(guild): int(channel)
@@ -187,6 +200,7 @@ class SpokenInteraction:
         self.response = _Response()
         self.followup = _Followup(self)
         self.sent_file = False
+        self.acted = False  # the LLM carried something out
         self.last_song = None  # url of the last one this request asked for
         # MusicCommands.announce posts to the channel for an old interaction
         self.created_at = discord.utils.utcnow() - datetime.timedelta(hours=1)
@@ -195,7 +209,7 @@ class SpokenInteraction:
 class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.worker = client.SpeechWorker(self.heard, self.report)
+        self.worker = client.SpeechWorker(self.heard, self.report, self.woken)
         self.turns: dict[int, asyncio.Lock] = {}  # one reply at a time, by guild id
         self.channels: dict[int, discord.abc.Messageable] = {}  # on, by guild id
         self.listening: dict[int, int] = {}  # guild id -> voice channel announced in
@@ -348,6 +362,15 @@ class Jarvis(commands.Cog):
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def woken(self, guild_id: int, user_id: int, heard: bool) -> None:
+        """Someone said the name (`heard`), or said it and then nothing else."""
+        if guild_id in self.listening:
+            self._chime(self.bot.get_guild(guild_id), LISTENING if heard else IGNORING)
+
+    def _chime(self, guild, sound: AudioSegment) -> None:
+        self._in_background(audio_player.play_in(guild, sound, f"{IDENTIFIER}-chime",
+                                                 CHIME_HEADROOM), "A chime")
+
     def report(self, stats: dict) -> None:
         """Counts only, to tell a missed wake word from one that never came."""
         _timing.info(
@@ -390,6 +413,8 @@ class Jarvis(commands.Cog):
         if not reply:
             # a sound is playing, or it wasn't meant for us
             _timing.info("%s: no spoken reply, %.1fs request", intent.kind, details["length"])
+            if intent.kind == "ask" and not spoken.acted:
+                self._chime(guild, IGNORING)
             return
         decided = time.monotonic()
         pcm = await self.worker.speak(reply)
@@ -563,6 +588,7 @@ class Jarvis(commands.Cog):
             actions = [action for _, arguments in calls for action in arguments["actions"]]
             if not actions:
                 return "Sorry, I can't do that."
+            spoken.acted = True
             replies = []
             for action in actions[:MAX_ACTIONS]:
                 wanted = ACTIONS[action.pop("action")][2](**action)

@@ -53,9 +53,12 @@ def missing() -> str | None:
 class SpeechWorker:
     """Starts the worker process, keeps it running, and talks to it."""
 
-    def __init__(self, on_heard, on_stats=lambda stats: None):
+    def __init__(self, on_heard, on_stats=lambda stats: None,
+                 on_wake=lambda guild, user, heard: None):
         self.on_heard = on_heard  # called on the event loop: guild, user, details
         self.on_stats = on_stats
+        # guild, user, and whether it's the name (True) or nothing after it (False)
+        self.on_wake = on_wake
         self.dropped = 0  # packets that didn't fit in the queue
         self.process: subprocess.Popen | None = None
         self.ready = False
@@ -178,6 +181,8 @@ class SpeechWorker:
             _log.info("Speech worker ready after %.1fs", time.monotonic() - self._started)
         elif kind == protocol.HEARD:
             self.on_heard(guild, user, json.loads(payload))
+        elif kind in (protocol.WOKE, protocol.MISSED):
+            self.on_wake(guild, user, kind == protocol.WOKE)
         elif kind == protocol.STATS:
             dropped, self.dropped = self.dropped, 0
             self.on_stats(json.loads(payload) | {"dropped": dropped * 0.02})
