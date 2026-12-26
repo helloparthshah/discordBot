@@ -1,10 +1,22 @@
 import asyncio
 import discord
 import os
+import random
 from dotenv import load_dotenv
 import requests
 from discord.ext import commands
 from discord import app_commands
+
+YO_MAMA_JOKES_URL = "https://raw.githubusercontent.com/beanboi7/yomomma-apiv2/master/jokes.json"
+
+
+def fetch_yo_mama_jokes() -> list[str]:
+    response = requests.get(YO_MAMA_JOKES_URL, timeout=10)
+    response.raise_for_status()
+    jokes = response.json()
+    if not isinstance(jokes, list) or not jokes:
+        raise ValueError("joke list is empty or not a list")
+    return jokes
 
 
 class Extras(commands.Cog):
@@ -12,6 +24,7 @@ class Extras(commands.Cog):
         self.bot = bot
         load_dotenv()
         self.OPEN_WEATHER_KEY = os.getenv('OPEN_WEATHER_KEY')
+        self.yo_mama_jokes = []  # filled on first use
 
     @app_commands.command(name="yo_mama", description="Yo mama")
     @app_commands.describe(
@@ -19,13 +32,18 @@ class Extras(commands.Cog):
     )
     async def yo_mama(self, inter: discord.Interaction, user: discord.Member):
         await inter.response.defer()
-        # read the response and send it as a message
-        response = requests.get(
-            'https://www.yomama-jokes.com/api/v1/jokes/random/')
-        data = response.json()
+        if not self.yo_mama_jokes:
+            try:
+                # in a thread, so a slow download can't stall the bot
+                self.yo_mama_jokes = await asyncio.to_thread(fetch_yo_mama_jokes)
+            except (requests.RequestException, ValueError) as e:
+                print(f"Could not load yo mama jokes: {e}", flush=True)
+                await inter.followup.send("Couldn't get a joke right now, try again later.")
+                return
+        joke = random.choice(self.yo_mama_jokes)
         # send as embed while tagging the user (discord.Member)
         await inter.followup.send(embed=discord.Embed(title="Yo mama",
-                                                      description="Hey "+user.mention+", "+data['joke']))
+                                                      description="Hey "+user.mention+", "+joke))
 
     @app_commands.command(name="dancing_ujju", description="Dancing Ujju")
     async def dancing_ujju(self, inter: discord.Interaction):
