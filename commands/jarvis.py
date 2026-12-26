@@ -52,6 +52,9 @@ ASK = ("You are the voice assistant in a Discord voice channel, and your reply w
        "If they tell you to control the music, volume, soundboard or a clip, or to "
        "post a message, call control once, listing every action the request needs in order, and write "
        "nothing: 'stop this and play some jazz' is stop_music and then play_song. "
+       "For 'play' something, use play_sound if it's the name of a listed sound, "
+       "allowing for how it may have been misheard, and play_song if they say it's "
+       "a song, name an artist, or nothing listed sounds like it. "
        "Only do what was asked. A question about a song or an "
        "artist wants an answer, not a tool. Never claim to have done something "
        "without calling control, and if no action does it, say you can't.\n\n"
@@ -61,6 +64,12 @@ ASK = ("You are the voice assistant in a Discord voice channel, and your reply w
        "end of a sentence about you ('is broken again', 'last week', 'off', 'said "
        "something funny'), reply with only the word SKIP, and don't ask what they meant. SKIP is text for "
        "being ignored, and has nothing to do with skipping a song.")
+
+# How alike a request and a sound's name must be to play the sound outright, and
+# to leave it to the model whether they meant the sound or a song
+SURE, MAYBE = 0.88, 0.65
+MAX_SOUNDS = 400  # names the model is given
+SOUNDS_FOR = 60  # seconds a server's list of sounds is kept
 
 MAX_ACTIONS = 4  # carried out for one request
 MAX_SOURCES = 3  # links posted with an answer from the web
@@ -78,7 +87,7 @@ ACTIONS = {
         "Find a song on YouTube and play it, or queue it if one is already playing. "
         "For a mood or genre, choose one well-known song that fits.",
         {"song": {"type": "string", "description": "Title and artist"}},
-        lambda song: intents.Intent("play", song)),
+        lambda song: intents.Intent("play", song, youtube=True)),
     "skip_song": ("Skip the song that's playing.", {}, lambda: intents.Intent("skip")),
     "pause_music": ("Pause the music, to carry on later.", {},
                     lambda: intents.Intent("pause")),
@@ -92,8 +101,8 @@ ACTIONS = {
         {"by": _integer("Negative for quieter. 10 is a bit, 20 is usual, 40 is a lot.")},
         lambda by: intents.Intent("volume", number=by, relative=True)),
     "play_sound": (
-        "Play a short sound effect from the server's soundboard.",
-        {"sound": {"type": "string", "description": "For example: airhorn"}},
+        "Play one of the sounds on the server's soundboard.",
+        {"sound": {"type": "string", "description": "Its name, exactly as listed"}},
         lambda sound: intents.Intent("sound", sound)),
     "save_clip": (
         "Post a recording of what was just said in the voice channel.",
@@ -210,6 +219,7 @@ class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.worker = client.SpeechWorker(self.heard, self.report, self.woken)
+        self.sounds: dict[int, tuple] = {}  # when fetched and what, by guild id
         self.turns: dict[int, asyncio.Lock] = {}  # one reply at a time, by guild id
         self.channels: dict[int, discord.abc.Messageable] = {}  # on, by guild id
         self.listening: dict[int, int] = {}  # guild id -> voice channel announced in
@@ -285,7 +295,8 @@ class Jarvis(commands.Cog):
         notice = (f"🎙️  I'm listening for **\"Jarvis\"** in {channel.mention}. "
                   f"Only what follows it is transcribed, and I don't save audio or "
                   f"text. Simple commands are handled here; anything else goes to OpenAI "
-                  f"as text, with the name of the song that's playing, and it may search "
+                  f"as text, with the names of the song that's playing and your soundboard's "
+                  f"sounds, and it may search "
                   f"the web. `/jarvis enabled:false` turns this off.")
         for target in (channel, self.channels[guild.id]):
             try:
@@ -469,7 +480,29 @@ class Jarvis(commands.Cog):
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    async def _sounds(self, guild) -> dict:
+        """The server's soundboard, as {name: id}."""
+        fetched, sounds = self.sounds.get(guild.id, (None, {}))
+        if fetched is None or time.monotonic() - fetched > SOUNDS_FOR:
+            board = self.bot.get_cog("SoundboardCommands")
+            try:
+                sounds = await asyncio.to_thread(lambda: {
+                    row["name"]: row["_id"] for row in
+                    board.soundboardCollection.find({"server": guild.id}, {"name": 1})})
+            except Exception as exc:  # songs and questions should still work
+                _log.error("Couldn't list the soundboard: %s", type(exc).__name__)
+                return sounds
+            self.sounds[guild.id] = time.monotonic(), sounds
+        return sounds
+
     async def _do_play(self, spoken, intent) -> str:
+        if not intent.youtube:
+            names = list(await self._sounds(spoken.guild))
+            if intents.closest(intent.text, names, SURE):
+                return await self._do_sound(spoken, intent)
+            if intents.closest(intent.text, names, MAYBE):
+                return await self._do_ask(spoken, intents.Intent(
+                    "ask", f"play {intent.text}", song=intent.text))
         return await self._play_song(spoken, intent.text)
 
     async def _play_song(self, spoken, query: str) -> str:
@@ -493,18 +526,16 @@ class Jarvis(commands.Cog):
     async def _do_sound(self, spoken, intent) -> str:
         board = self.bot.get_cog("SoundboardCommands")
 
-        def find():
-            sounds = {row["name"]: row["_id"] for row in
-                      board.soundboardCollection.find({"server": spoken.guild.id},
-                                                      {"name": 1})}
-            return sounds.get(intents.closest(intent.text, list(sounds)))
-
-        sound = await asyncio.to_thread(find)
+        sounds = await self._sounds(spoken.guild)
+        sound = sounds.get(intents.closest(intent.text, list(sounds)))
         if sound is not None:
             await board.playUrl(spoken, sound)
             return ""
         if intent.song:
             return await self._play_song(spoken, intent.song)
+        if sounds and not spoken.acted:  # it may see what was misheard
+            return await self._do_ask(spoken, intents.Intent(
+                "ask", f"play the {intent.text} sound from the soundboard"))
         return f"I don't have a sound called {intent.text}."
 
     async def _do_skip(self, spoken, intent) -> str:
@@ -574,11 +605,13 @@ class Jarvis(commands.Cog):
         return f"Sent to {speakable(re.sub(r'[-_]', ' ', channel.name))}."
 
     async def _do_ask(self, spoken, intent) -> str:
+        sounds = list(await self._sounds(spoken.guild))[:MAX_SOUNDS]
         try:
             answer, calls, sources = await asyncio.to_thread(
                 openai_chat.ask,
                 f"{ASK}\n\nIt is {datetime.datetime.now():%A %d %B %Y, %H:%M}. "
-                f"{self._playing(spoken.guild)}", intent.text,
+                f"{self._playing(spoken.guild)}\n\nSounds on the soundboard: "
+                f"{json.dumps(sounds, ensure_ascii=False)}", intent.text,
                 [CONTROL, openai_chat.WEB_SEARCH])
         except openai_chat.OpenAIError as exc:
             if intent.song:

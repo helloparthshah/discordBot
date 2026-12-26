@@ -46,6 +46,7 @@ class Tools(unittest.IsolatedAsyncioTestCase):
             done.append((intent.kind, intent.number))
             return f"{intent.kind}."
         cog._do_skip = cog._do_volume = record
+        cog._sounds = AsyncMock(return_value={})
         calls = [("control", {"actions": [
             {"action": "skip_song"}, {"action": "change_volume", "by": -10}]})]
         with patch.object(jarvis.openai_chat, "ask", return_value=Answer("", calls, [])):
@@ -53,6 +54,19 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done, [("skip", None), ("volume", -10)])
         self.assertEqual(reply, "skip. volume.")
 
+
+    async def test_sound_or_song(self):
+        cog = MagicMock(_sounds=AsyncMock(return_value={"Baby": 1, "tau tau": 2, "N": 3}))
+        for name in ("_do_sound", "_do_ask", "_play_song"):
+            setattr(cog, name, AsyncMock(return_value=name))
+        for said, expected in (
+                ("play baby", "_do_sound"), ("Play Tau-Tau.", "_do_sound"),
+                ("play the song baby", "_play_song"), ("play baby on YouTube", "_play_song"),
+                ("play Baby by Justin Bieber", "_play_song"), ("play tau tow", "_do_ask"),
+                ("play Espresso", "_play_song"), ("play In the End", "_play_song")):
+            with self.subTest(said):
+                self.assertEqual(await jarvis.Jarvis._do_play(cog, MagicMock(), parse(said)), expected)
+        self.assertIn("baby", [call.args[1] for call in cog._play_song.await_args_list])
 
     async def test_messages_go_only_where_the_speaker_can_post(self):
         def channel(name, id, *cannot_post):
@@ -133,6 +147,8 @@ class Commands(unittest.TestCase):
         self.check("sound", "play the sound of silence", song="the sound of silence")
         self.assertEqual(closest("air horn", ["bruh", "Airhorn"]), "Airhorn")
         self.assertIsNone(closest("of silence", ["bruh", "Airhorn"]))
+        self.assertEqual(closest("Rizz", ["rizz", "rizz++"]), "rizz")
+        self.assertEqual(closest("rizz", ["rizz++", "rizz"]), "rizz")
 
     def test_clips(self):
         self.check("clip", "Clip that.", "clip it please", "click that", "Put that.")

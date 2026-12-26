@@ -17,6 +17,7 @@ class Intent:
     text: str = ""            # what to play, or the question
     number: int | None = None  # volume level or change, or seconds to clip
     relative: bool = False    # volume: `number` is a change rather than a level
+    youtube: bool = False     # play: they said it's a song, so not a sound
     channel: str = ""         # message: where, or empty for the usual one
     song: str = ""            # what to search for if there's no such sound, or no LLM
 
@@ -56,7 +57,8 @@ _SOUND_LAST = re.compile(r"play (?:the |a |an )?(?P<x>.+?) sound(?: effect)?"
 _SOUND_FIRST = re.compile(r"play (?:the |a )?(?:sound ?board )?sound(?: effect)?"
                           r"(?: called| named)? (?P<x>.+)", re.I)
 _BOARD = re.compile(r"play (?:the |a |an )?(?P<x>.+?) (?:from|on) the sound ?board", re.I)
-_PLAY = re.compile(r"play (?:me )?(?:the song )?(?P<x>.+)", re.I)
+_PLAY = re.compile(r"play (?:me )?(?P<song>the song )?(?P<x>.+?)"
+                   r"(?P<youtube> (?:on|from|off) you ?tube)?", re.I)
 
 
 # Not a title to search for: "play something chill", "play Espresso and then Taste"
@@ -122,11 +124,12 @@ def _parse(heard: str) -> Intent | None:
     # A song keeps its ending: "play Please Please Please" is not "play"
     play = _PLAY.fullmatch(whole)
     text = _TAIL.sub("", whole)
+    named = bool(play and (play["song"] or play["youtube"]))
     # Whisper can get stuck on a one-word request: "Stop Stop Stop Stop Stop"
     if re.fullmatch(r"(\w+)(?:\W+\1){3,}", text, re.I):
         text = text.split()[0]
     if play and text.lower() == "play" and play["x"].lower() != "please":
-        return Intent("play", play["x"])
+        return Intent("play", play["x"], youtube=named)
     plain = re.sub(r"[,.!?]", "", text.lower())
 
     if _SKIP.fullmatch(plain):
@@ -158,15 +161,18 @@ def _parse(heard: str) -> Intent | None:
     if play and _VAGUE.match(play["x"]):
         return Intent("ask", text, song=play["x"])
     if play:
-        return Intent("play", play["x"])
+        return Intent("play", play["x"], youtube=named)
     return Intent("ask", text)
 
 
-def closest(wanted: str, names: list[str]) -> str | None:
+def closest(wanted: str, names: list[str], cutoff: float = 0.7) -> str | None:
     """The name that sounds most like what was heard: 'air horn' for 'Airhorn'."""
     def squash(name: str) -> str:
         return re.sub(r"[\W_]", "", name.lower())
 
-    by_squashed = {squash(name): name for name in names if squash(name)}
-    found = difflib.get_close_matches(squash(wanted), by_squashed, n=1, cutoff=0.7)
+    for name in names:  # "rizz" and "rizz++" only differ in what's squashed
+        if name.lower() == wanted.lower():
+            return name
+    by_squashed = {squash(name): name for name in reversed(names) if squash(name)}
+    found = difflib.get_close_matches(squash(wanted), by_squashed, n=1, cutoff=cutoff)
     return by_squashed[found[0]] if found else None
